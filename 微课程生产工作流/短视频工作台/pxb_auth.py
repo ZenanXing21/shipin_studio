@@ -5,14 +5,13 @@ from hashlib import sha256
 from hmac import compare_digest
 from http.cookies import CookieError, SimpleCookie
 import json
-import logging
 import os
 import re
 from secrets import token_urlsafe
 from socket import gaierror
 from ssl import SSLError
 from threading import RLock
-from time import monotonic, time
+from time import monotonic
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
@@ -25,6 +24,7 @@ LOGIN = "/v1/auth/pxb/login"
 SESSION_COOKIE = "__Host-studio-session"
 CSRF_COOKIE = "__Host-studio-csrf"
 BROWSER_COOKIE = "__Host-studio-oidc"
+LEGACY_REAUTH_COOKIE = "__Host-studio-reauth"
 ENDPOINTS = ("authorization_endpoint", "token_endpoint", "userinfo_endpoint", "jwks_uri")
 DEFAULT_SCOPE = "openid profile email phone pxb"
 USER_AGENT = "TaokeStudio-OIDC/2026.12.09.1 (+https://vibe-course.91pxb.com)"
@@ -215,29 +215,32 @@ class Provider:
             "redirect_uri": client.redirect, "code": code, "code_verifier": flow["verifier"],
         })
         id_token = tokens.get("id_token")
+        verified = {}
+        if id_token is not None:
+            verified = self.verify_id(id_token, metadata, client, flow["nonce"])
         access = tokens.get("access_token")
-        verified = self.verify_id(id_token, metadata, client, flow["nonce"]) if id_token is not None else {}
-        if "auth_time" in verified:
-            authenticated = verified["auth_time"]
-            started = flow["expires"] - LOGIN_WINDOW_SECONDS
-            if (type(authenticated) not in (int, float) or
-                    not started - 10 <= authenticated <= time() + 10):
-                raise LoginError("培训宝沿用了之前的登录记录，请在培训宝登录页面重新认证。")
-        if access is not None and (not isinstance(access, str) or len(access) > 16384 or not access.isascii()
-                                   or any(item.isspace() or ord(item) < 32 for item in access)):
+        if access is not None and (not isinstance(access, str) or not re.fullmatch(r"[!-~]{1,16384}", access)):
             raise LoginError("培训宝返回了无效的访问令牌。")
+        if not verified:
+            if not access:
+                raise LoginError("培训宝未返回可用的登录令牌，请重新使用培训宝登录。")
+            token_type = tokens.get("token_type", "Bearer")
+            if not isinstance(token_type, str) or token_type.lower() != "bearer":
+                raise LoginError("培训宝返回了无效的访问令牌类型。")
         if "at_hash" in verified:
             expected = urlsafe_b64encode(sha256((access or "").encode()).digest()[:16]).rstrip(b"=").decode()
             if not access or verified["at_hash"] != expected:
                 raise LoginError("培训宝返回的访问令牌与身份令牌不匹配。")
         info = self.request(metadata["userinfo_endpoint"], token=access) if access else {}
-        if info and (not isinstance(info.get("sub"), str) or not info["sub"].strip()
-                     or (verified and verified["sub"] != info["sub"])):
-            raise LoginError("培训宝的账户身份校验不一致，请重新登录。")
         if not verified:
-            if not info.get("sub"):
-                raise LoginError("培训宝未返回可验证的账户身份。")
-            logging.info("培训宝授权响应仅使用 UserInfo 确认账户")
+            # Some 培训宝 clients return only a bearer token from the server-side code exchange.
+            # Use the provider's HTTPS UserInfo response to identify the account in that case.
+            subject = info.get("sub")
+            if not isinstance(subject, str) or not subject.strip():
+                raise LoginError("培训宝未返回可核对的账号标识，请重新使用培训宝登录。")
+            return info
+        if info and (not isinstance(info.get("sub"), str) or not info["sub"].strip() or info["sub"] != verified["sub"]):
+            raise LoginError("培训宝的账户身份校验不一致，请重新登录。")
         for field in ("pxb_root_company_id", "pxb_student_id"):
             if identifier(verified.get(field)) and identifier(info.get(field)) and (
                 identifier(verified[field]) != identifier(info[field])
@@ -317,10 +320,13 @@ class Auth:
         claims = self.provider.claims(flow, client, code[0])
         token, csrf = self.store.sign_in(self.settings.issuer, claims, flow["entrance"], self.settings.ttl,
                                          login_flow=flow)
-        return self.settings.origin + flow["next_path"], (
+        cookies = (
             make_cookie(SESSION_COOKIE, token, self.settings.ttl),
             make_cookie(CSRF_COOKIE, csrf, self.settings.ttl, http_only=False),
         )
+        if request_cookie(headers, LEGACY_REAUTH_COOKIE):
+            cookies += (make_cookie(LEGACY_REAUTH_COOKIE, "", 0),)
+        return self.settings.origin + flow["next_path"], cookies
 
     def session(self, headers):
         return self.store.session(request_cookie(headers, SESSION_COOKIE), self.settings.issuer)

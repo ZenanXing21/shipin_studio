@@ -5,8 +5,22 @@ import math
 import re
 import unicodedata
 
+import character_motion
+import asset_router
+import motion_library
+import prop_stage
+import desk_explainer
 import model as m
+import mg_components
+import mg_specs
+import mg_styles
+import code_styles
 import motion_sync
+import narrative
+import paper_scenes
+import paper_story
+import scene_routing
+import storyboard_visuals
 
 
 TITLE_NAMES = {"标题", "主标题", "页面主标题", "镜头主标题"}
@@ -14,10 +28,9 @@ BRAND = re.compile(r"logo|徽标|品牌标识|页眉|页脚|^header|^footer|^顶
 BACKDROP = re.compile(r"^(?:底图|背景|画布背景|统一背景|全片背景|版式背景|文字区衬底|背景底板)$", re.I)
 RULE = re.compile(r"标题.*线|^强调线$|^分隔线$")
 LAYOUT_NAMES = {"flow": "流程图", "compare": "比较图", "hierarchy": "层级图", "list": "要点列表", "focus": "重点说明",
-                "cause": "因果图", "cycle": "循环图", "timeline": "时间里程碑"}
+                "cause": "因果图", "cycle": "循环图", "timeline": "时间里程碑", "containment": "包含层级",
+                "transfer": "输入产出", "parallel": "并列维度", "relations": "逻辑关系", "software": "软件操作"}
 SPECIAL_LAYOUTS = {"cause", "cycle", "timeline"}
-MEASURE = re.compile(r"(?<![\d.±+-])(\d{1,9}(?:\.\d{1,5})?)\s*(%|小时|分钟|万元|秒|天|人|件|次|元)")
-APPROXIMATE = re.compile(r"大约|约为|约\s*\d|至少|至多|不到|超过|低于|多于|[~～]|左右")
 DATE = re.compile(r"(?:周|星期)[一二三四五六日天]|第[一二三四五六七八九十\d]+[天周月年]|\d{1,2}月|\d{4}年")
 
 
@@ -95,6 +108,8 @@ def master_scene(source, headline, seconds, *, chapter=None, summary="", use_sum
         original = item["id"]
         item.update(id=m.uid(), start=0, end=seconds, master_layer=True)
         item.pop("changes", None)
+        if item.get("template_field") == "sample_caption":
+            item["preview_only"] = True
         if item.get("group"):
             item["group"] = group_ids[item["group"]]
         if title and original == title["id"]:
@@ -213,21 +228,8 @@ def layer(kind, name, x, y, w, h, style, **fields):
 
 
 def comparison_values(points, spoken):
-    if any(APPROXIMATE.search(text) for text in (spoken, *points)):
-        return []
-    measured = {match.groups() for match in MEASURE.finditer(unicodedata.normalize("NFKC", spoken))}
-    values, units = [], set()
-    for point in points:
-        text = unicodedata.normalize("NFKC", point)
-        match = MEASURE.search(text)
-        if not match or match.groups() not in measured or re.search(r"[\d±+-]", text[:match.start()] + text[match.end():]):
-            return []
-        values.append(float(match[1]))
-        units.add(match[2])
-    if not values or len(units) != 1 or max(values) == 0:
-        return []
-    scale = 100 if units == {"%"} else max(values)
-    return [value / scale for value in values] if max(values) <= scale else []
+    spec = mg_specs.from_points(points, spoken)
+    return [item["value"] / mg_specs.scale(spec) for item in spec["items"]] if spec else []
 
 
 def motion_part(timing, part, shot_seconds, length, offset=0):
@@ -390,18 +392,26 @@ def tree_links(x, center, left, top, height, gap, accent, base, timing, i, shot_
             for index, (name, sx, sy, w, h, direction) in enumerate(sections)]
 
 
-def build_motion(row, area, theme, ratio, image, *, seconds, anchor, limit, approved=None):
+def build_motion(row, area, theme, ratio, image, *, seconds, anchor, limit, approved=None, style=None, spec=None,
+                 components=()):
+    if components and components[0] in ("illustration", "screenshot", "screenshot-card", "interface", "mascot", "routed-text"):
+        return motion_library.draw(components[0], spec, row, area, theme, seconds=seconds,
+                                   anchor=anchor, limit=limit, ratio=ratio, image=image)
     layout = row.get("layout")
-    points = [point for point in row.get("points", []) if isinstance(point, str) and point.strip()][:3]
-    if not isinstance(layout,str) or layout not in LAYOUT_NAMES or layout == "focus" or len(points) < 2:
+    points = [point for point in row.get("points", []) if isinstance(point, str) and point.strip()][:storyboard_visuals.MAX_POINTS]
+    conditions = {link["point"]-1: link["condition"] for link in row.get("relations", [])
+                  if link["kind"] == "condition" and link["condition"]}
+    conditional_tree = layout == "hierarchy" and bool(conditions)
+    if layout in mg_components.RELATION_COMPONENTS:
+        layout = "list"
+    if (not isinstance(layout,str) or layout not in LAYOUT_NAMES or layout == "focus"
+            or len(points) < 2 and not conditional_tree):
         layout = "focus"
         headline = row.get("title", "")
-        screen = next((text for text in (row.get("screen"), *points, row.get("spoken", "")[:90])
+        screen = next((text for text in (row.get("screen"), *points)
                        if text and text.strip() != headline.strip()), "")
         points = [screen] if screen else []
     x, y, right, bottom = area
-    if not points and not image:
-        return [], []
     group = m.uid()
     base = {"group": group}
     media = None
@@ -422,7 +432,7 @@ def build_motion(row, area, theme, ratio, image, *, seconds, anchor, limit, appr
         elif points:
             bottom = iy - 18
     count = len(points)
-    if (approved and approved["count"]==count and approved["layout"]==LAYOUT_NAMES[layout]
+    if (approved and not conditional_tree and approved["count"]==count and approved["layout"]==LAYOUT_NAMES[layout]
             and len(approved["project"]["scenes"][0]["layers"])+bool(media)<=limit
             and right-x>=400 and bottom-y>=160):
         cues=motion_sync.arrange(row,points,anchor,seconds,focus=layout=="focus")
@@ -430,6 +440,13 @@ def build_motion(row, area, theme, ratio, image, *, seconds, anchor, limit, appr
         if media:
             reused.append(media)
         return reused,[{"id":group,"name":LAYOUT_NAMES[layout],"motion_asset":approved["id"]}]
+    for component in components:
+        native, groups = motion_library.draw(component, spec, row, area, theme, seconds=seconds,
+                                             anchor=anchor, limit=limit, ratio=ratio, image=image)
+        if native:
+            return native, groups
+    if not points and not image:
+        return [], []
     decorative = limit - count - bool(media)
     if decorative < 0:
         raise ValueError("模板图层过多，无法添加本镜的内容图层")
@@ -482,6 +499,8 @@ def build_motion(row, area, theme, ratio, image, *, seconds, anchor, limit, appr
     cards = decorative - arrows >= count
     bars = decorative - arrows >= 2 * count
     for i, (point, cue) in enumerate(zip(points, flows)):
+        if (condition := conditions.get(i)) and storyboard_visuals.missing_terms([condition], [point]):
+            point = condition + "\n" + point
         length = cue["motion_duration"]
         timing = beat_style(cue)
         left = x if tall else x + i * (width + gap)
@@ -496,8 +515,15 @@ def build_motion(row, area, theme, ratio, image, *, seconds, anchor, limit, appr
         if i and i <= arrows:
             box = (left + width / 2 - 11, top - gap + 3, 22, gap - 6) if tall else (
                 left - gap + 5, top + height / 2 - 15, gap - 10, 30)
+            connector_lead = cue["lead"]
+            connector_length = min(.28, length + connector_lead)
+            if style:
+                # Adapt the 0.6-second arrow with a halfway node reveal from Motion Canvas's state-machine scene.
+                gap_before_cue = cue["start"] - flows[i - 1]["start"]
+                connector_lead = min(.30, gap_before_cue / 2, seconds - cue["start"])
+                connector_length = max(.04, 2 * connector_lead)
             layers.append(layer("shape", f"步骤连接 {i}", *box, accent, **base,
-                                **motion_part(timing, "connector", seconds, min(.28, length + cue["lead"]), -cue["lead"]),
+                                **motion_part(timing, "connector", seconds, connector_length, -connector_lead),
                                 shape="arrow", motion="reveal", motion_direction="down" if tall else "right",
                                 theme_role="accent"))
         if cards:
@@ -537,33 +563,372 @@ def build_motion(row, area, theme, ratio, image, *, seconds, anchor, limit, appr
     return layers, [{"id": group, "name": LAYOUT_NAMES[layout]}]
 
 
-def compose(row, template, image, ratio, seconds, anchor, *, chapter=None, background=None, approved=None):
+def style_variant(row, opening=False, closing=False, spec=None):
+    if row.get("_path"):
+        return "steps"
+    if row.get("continuity"):
+        opening = closing = False
+    layout = row.get("layout")
+    spec = spec or mg_specs.for_shot(row)
+    if spec["kind"] == "data":
+        return "data"
+    if layout == "compare":
+        return "comparison"
+    if spec["kind"] in ("process", "software") or layout in ("flow", "timeline", "cycle", "hierarchy", "containment", "transfer"):
+        return "steps"
+    if closing or re.match(r"(?:小结|总结|记住|回顾|带走)", row.get("title", "")):
+        return "summary"
+    return "intro" if opening else "concept"
+
+
+def apply_style_to_panels(elements, style, seconds):
+    for item in elements:
+        if (item["type"] != "shape" or item.get("theme_role") != "panel"
+                or item.get("shape", "rect") not in ("rect", "pill")):
+            continue
+        item["radius"] = min(style["radius"], item["h"] * .23)
+        item["motion"] = style["entry"]
+        item["motion_duration"] = min(item.get("motion_duration", .32), style["title_seconds"], seconds)
+        if style["motif"] == "glass":
+            item["opacity"] = .88
+
+
+def keyword_layer(missing, area, theme, ratio, height):
+    left, _, right, bottom = area
+    copy = "  ·  ".join(missing)
+    size = 35 if ratio == "16:9" else 54
+    vertical_scale = 1.27 if ratio == "16:9" else .42
+    while size > 20 and line_count(copy, right - left, size) * size * vertical_scale > height - 4:
+        size -= 2
+    return layer("text", "必留关键词", left, bottom - height, right - left, height, theme["ink"],
+                 text=copy, size=size, weight=theme["weight"], font=theme["font"], start=0,
+                 align="center", theme_role="ink")
+
+
+def story_cast(scene, row, area, theme, interaction, clock, anchor, seconds):
+    actors = row["performers"]
+    events = row["narrative"]["actions"]
+    left, top, right, bottom = area
+    staff = ""
+    if interaction:
+        order = next((event for event in events if event["kind"] == "request" and event["target"]), None)
+        handoff = next((event for event in events if event["kind"] == "handoff"), None)
+        staff = (order or {}).get("target") or (handoff or {}).get("actor", "")
+        shopper = (order or {}).get("actor") or (handoff or {}).get("target") or actors[0]["role"]
+        positions = {shopper: (1160, 557, 184, 251)}
+        if staff and staff != shopper:
+            positions[staff] = (1465, 476, 177, 236)
+    else:
+        lane = (right-left)*(.46 if len(actors)>1 else .27)
+        content_right = right-lane-22
+        height = (bottom-top)*.85
+        width = lane/len(actors)
+        positions = {actor["role"]: (right-lane+i*width, top+8, width, height)
+                     for i, actor in enumerate(actors)}
+        area = left, top, content_right, bottom
+
+    entered = any(event["kind"] == "arrive" for event in events)
+    objects = {"arrive": (1060, 482, 140, 170), "request": (1342, 556, 102, 91),
+               "acknowledge": (1342, 556, 102, 91), "handoff": (1340, 562, 210, 116),
+               "inspect": (1291 if entered else 1084, 476, 122, 112)} if interaction else {}
+    fallback = (left+(area[2]-left)*.57, top, (area[2]-left)*.33, (bottom-top)*.58)
+    actor_budget = m.MAX_LAYERS - max(10, len(row.get("points", []))*4+3)
+    pending_effects = []
+    for i, performer in enumerate(actors):
+        role = performer["role"]
+        bounds = positions.get(role)
+        effect_bounds = {}
+        for number, event in enumerate(events, 1):
+            if event["emphasis"] == "object":
+                effect_bounds[number] = objects.get(event["kind"], fallback)
+            if event["emphasis"] == "target" and event["target"] in positions:
+                effect_bounds[number] = positions[event["target"]]
+        performance = {**row, "performance": performer["performance"], "event_clock": clock, "effect_bounds": effect_bounds,
+                       "reaction_events": [number for number, event in enumerate(events, 1) if event["target"] == role]}
+        if bounds:
+            look = performer["look"]
+            faces_content = look.get("form") == "cutout" and len(actors) == 1
+            avatar, group = character_motion.draw(performer["name"], look, bounds, performance, anchor, seconds,
+                                                  facing=1 if role == staff or not interaction and (i%2 or faces_content) else -1,
+                                                  compact=len(actors)>2)
+            if performer.get("rig_id"):
+                group["rig_id"] = performer["rig_id"]
+            if len(scene["layers"])+len(avatar) <= actor_budget-(len(actors)-i-1):
+                if role == staff:
+                    counter = next((j for j, item in enumerate(scene["layers"]) if item["name"] == "点单柜台前沿"), len(scene["layers"]))
+                    scene["layers"][counter:counter] = avatar
+                else:
+                    scene["layers"].extend(avatar)
+                group["name"] = f"{role} · {performer['name']}"[:100] if role != performer["name"] else group["name"]
+                scene["groups"].append(group)
+                character_motion.add_effect(pending_effects, group["id"], bounds, performance, anchor, seconds, theme["detail"])
+                continue
+        cue = next((clock[n][0] for n, event in enumerate(events) if role in (event["actor"], event["target"])), anchor)
+        x, y, w, _ = bounds or (1020+(i%4)*155, 823+(i//4)*38, 150, 42)
+        scene["layers"].append(layer("text", "叙事参与者", x, y, w, 46, theme["ink"],
+                                     text=role, size=24, align="center", start=cue, motion="rise"))
+    if not interaction:
+        for event, (at, end) in zip(events, clock):
+            if (event["kind"] == "handoff" and event["actor"] in positions and event["target"] in positions
+                    and end-at >= .15 and len(scene["layers"]) <= actor_budget-2):
+                story_handoff(scene, positions, event, at, min(at+.77, end), seconds, theme)
+    scene["layers"].extend(pending_effects[:max(0, actor_budget-len(scene["layers"]))])
+    return area
+
+
+def story_handoff(scene, positions, event, at, end, seconds, theme):
+    source, target = (positions[event[key]] for key in ("actor", "target"))
+    x, y, width, height = source
+    dest_x, dest_y, dest_width, dest_height = target
+    direction = 1 if dest_x > x else -1
+    source_x = x+width*(.69 if direction > 0 else .31)
+    dest_x += dest_width*(.31 if direction > 0 else .69)
+    source_y, dest_y = y+height*.56, dest_y+dest_height*.56
+    w = min(126, max(48, width*.53))
+    start, stop = at, min(seconds, end+.48)
+    slot = event["object"][:12]
+    prop = layer("shape", "交接物件", source_x-w/2, source_y-25, w, 50, theme["panel"], radius=8,
+                 start=start, end=stop)
+    objects = [prop]
+    if slot:
+        objects.append(layer("text", "物件名称", prop["x"]+3, prop["y"]+6, w-6, 38, theme["ink"],
+                             text=slot, size=min(24, (w-8)/max(3, len(slot))), weight=680, align="center", start=start, end=stop))
+    pose = desk_explainer.Pose
+    dx, dy = dest_x-source_x, dest_y-source_y
+    key = m.uid()
+    desk_explainer.animate_layers(objects, (source_x, source_y), [pose(at, scale=.8),
+        pose(at+(end-at)*.42, dx*.48, dy*.48-20, rotation=direction*7, easing="out"),
+        pose(end, dx, dy), pose(stop, dx, dy)], group=key)
+    scene["groups"].append({"id": key, "name": "交接 · "+slot if slot else "交接物件", "motion_component": "story-handoff"})
+    scene["layers"].extend(objects)
+
+
+def style_action(scene, style, variant):
+    """Retain stage blocking and rig coordinates while applying a video style."""
+    colors = mg_styles.palette(style, variant)
+    scene["bg"] = colors["paper"]
+    scene["caption_style"]["color"] = colors["ink"]
+    title = main_title(scene["layers"])
+    for layer in scene["layers"]:
+        if layer["name"] in ("镜头主标题", "必留关键词", "轨迹关键词", "沿途变化", "变化关键词", "要求名称"):
+            layer.update(color=colors["ink"], font=style["font"])
+        if layer["name"] == "待填项":
+            layer.update(color=colors["panel"], ppt_border=colors["accent"], ppt_width=2)
+        if layer["name"] in ("已选条件", "待确认"):
+            layer.update(color=colors["ink"], font=style["font"])
+        if layer["name"] in ("标题短线", "移动焦点", "选择光点"):
+            layer["color"] = colors["accent"]
+        if layer["name"] in ("参照虚线", "推演落点"):
+            layer["color"] = colors["detail"]
+    if title:
+        title.update(weight=style["weight"], motion=style["entry"])
+    if style.get("art") and len(scene["layers"]) < m.MAX_LAYERS:
+        group = m.uid()
+        mark = mg_styles.ornaments(style, "steps", "16:9", group)[-1]
+        mark.update(x=1550, y=32, w=213, h=144)
+        scene["layers"].append(mark)
+        scene["groups"].append({"id":group, "name":style["title"]})
+        if title:
+            title["w"] = min(title["w"], 1500-title["x"])
+
+
+def compose(row, template, image, ratio, seconds, anchor, *, chapter=None, background=None, approved=None,
+            style=None, tabletop=False, opening=False, closing=False, component_counts=None,
+            scene_template=None, prop_state=None):
+    source = row
+    software = scene_routing.is_software(row)
+    screenshot = software and image and image.get("type") == "screenshot"
+    routed = bool(row.get("screen_type") or screenshot)
+    media_focused = bool(screenshot or routed and (
+        software or image and image.get("kind") == "video"
+        or scene_template and scene_template.component in ("illustration", "mascot")))
+    spec = mg_specs.for_shot(row)
     summary = row.get("screen", "")
     headline = row.get("title", "")
     point_text = row.get("points", [])
     show_summary = (row.get("layout") in ("flow", "compare", "list", "hierarchy") and len(point_text) > 1
                     and 0 < len(summary) <= 48 and summary not in (headline, *point_text))
-    if template:
+    actor = image if (not routed and not software and image and image.get("usage") == "character" and character_motion.drawable(image.get("look"))
+                      and (tabletop or image["asset"] == row.get("character") and not image.get("scene_request"))) else None
+    performers = None if software else row.get("performers")
+    if performers and actor:
+        actor, image = None, None
+    interaction = row.get("interaction") if not (routed or software) and tabletop and not style and (not image or actor) else None
+    if actor:
+        image = None
+    if (actor or performers or scene_template and not image) and spec["kind"] == "character":
+        spec = {**spec, "kind": "concept"}
+    if (not routed and tabletop and len(performers or ()) > 2 and mg_components.is_verification(row, spec)
+            and not (interaction or style or image or actor or approved or row.get("character"))):
+        # The verification prop needs the stage when a multi-person scene has fallen back to a comparison.
+        performers = None
+        row = {**row, "performers": []}
+    clock = narrative.clock(row) if performers else []
+    if not software and not scene_template and style and not (template or image or approved or (background or {}).get("asset")) and (
+            row.get("metaphor") or performers) and ratio == "16:9":
+        import scene_library
+        import scene_schema
+        scene_template = scene_library.Library().choose(scene_schema.describe(row, 1), row, free=True,
+            tabletop=False, style=style, image=None, ratio=ratio, background=background)
+    if not software and (scene_template and scene_template.stage or
+            not routed and not scene_template and tabletop and not (interaction or image or actor or approved or style)
+            and ratio == "16:9" and not (background or {}).get("asset")):
+        kind = scene_template.stage if scene_template else ""
+        if kind in prop_stage.STAGES:
+            directed = prop_stage.build(row, spec, clock, seconds, anchor, kind, prop_state, tabletop)
+        else:
+            directed = paper_story.stage(row, spec, clock, seconds, anchor)
+        if directed:
+            if style:
+                style_action(directed, style, style_variant(row, opening, closing, spec))
+            if source.get("shot_spec"):
+                directed["mg"] = {"style": style["id"] if style else "", "layers": [layer["id"] for layer in directed["layers"]],
+                                  "source": mg_specs.source_fields(source)}
+            return {**directed, "id": m.uid(), "name": headline, "duration": seconds}
+    if style:
+        variant = style_variant(row, opening, closing, spec)
+        scene, style_area = mg_styles.frame(style, variant, headline or mg_styles.LAYOUTS[variant], ratio, seconds,
+                                            media_focused=media_focused)
+        if spec["items"] and ("keywords" not in row or spec["kind"] == "data"):
+            entries = spec["items"]
+            row = {**row, "points": [item["label"] + (" " + mg_specs.metric_label(item, spec["unit"])
+                                                       if spec["kind"] == "data" else "") for item in entries],
+                   "point_triggers": [item["trigger"] for item in entries]}
+        if not routed and spec["kind"] == "data" and not row.get("relations") and row.get("layout") not in ("hierarchy", "cycle"):
+            row["layout"] = "compare"
+        elif not routed and "relations" not in row and spec["kind"] in ("process", "software") and row.get("layout") in ("focus", "list"):
+            row = {**row, "layout": "flow"}
+    elif interaction:
+        beats = None
+        if performers:
+            prop_action = {"arrive": "enter", "inspect": "inspect", "request": "order", "acknowledge": "acknowledge", "handoff": "receive"}
+            beats = {}
+            for event, (at, end) in zip(row["narrative"]["actions"], clock):
+                if prop := prop_action.get(event["kind"]):
+                    beats.setdefault(prop, (at, min(end, at+.90)))
+        scene, style_area = paper_scenes.frame(row, interaction, seconds, anchor, narrative_beats=beats)
+    elif tabletop:
+        scene, style_area = desk_explainer.video_frame(headline, seconds, use_desk=paper_scenes.desk_needed(row))
+    elif template:
         scene = master_scene(template, headline, seconds, chapter=chapter, summary=summary, use_summary=show_summary)
     else:
         scene = {"bg": "#11261f", "layers": [], "groups": []}
+    layout = row.get("layout")
+    components = (mg_components.component_options(style, spec, row, tabletop=tabletop)
+                  if style or tabletop or component_counts is not None or any(
+                      link["kind"] == "prerequisite" for link in row.get("relations", ())) else
+                  (layout,) if layout in mg_components.RELATION_COMPONENTS else ())
+    if software:
+        components = ("screenshot-card" if screenshot else "interface",)
+    elif scene_template and scene_template.component:
+        components = (scene_template.component,)
+    elif scene_template and scene_template.stage:
+        components = components[:1]
+    if (component_counts is not None and len(components) > 1 and
+            (not tabletop or components[0] not in {"paper-stack", "paper-handoff", "paper-verification"})):
+        count = component_counts.get(components, 0)
+        component_counts[components] = count + 1
+        offset = count % len(components)
+        components = components[offset:] + components[:offset]
     surface = background or scene.get("background") or {"color": scene["bg"]}
     theme = palette(template or scene, surface["color"])
-    if not template:
+    theme["paper"] = surface["color"]
+    if style:
+        colors = mg_styles.palette(style, variant)
+        theme.update(ink=colors["ink"], panel=colors["panel"], accent=colors["accent"], detail=colors["detail"],
+                     font=style["font"], weight=style["weight"], motif=style["motif"], paper=colors["paper"],
+                     radius=style["radius"])
+    elif tabletop:
+        theme.update(ink=desk_explainer.INK, panel=desk_explainer.PAPER, accent=desk_explainer.TEAL,
+                     detail=desk_explainer.RUST, motif="paper")
+    elif not template:
         theme.update(accent="#b9e68a", detail="#a4cabb", panel=blend(surface["color"], "#93c6ac", .16))
+    theme.setdefault("motif", "minimal")
     if not main_title(scene["layers"]) and headline:
         scene["layers"].append(layer("text", "镜头主标题", 126, 150, 1668, 146, theme["ink"],
                                      text=headline, size=88, weight=780, start=0, motion="rise", theme_role="ink"))
-    if image or summary or point_text or row.get("spoken"):
+    required = [*row.get("keywords", []), *(link["condition"] for link in row.get("relations", []) if link["condition"])]
+    paper = (next((item for item in scene["layers"] if item["name"] == "纸面纹理"), None)
+             if tabletop and not interaction and source.get("shot_granularity") == "logic" else None)
+    if software or image or actor or performers or summary or point_text or required or (style or row.get("_path")) and spec["items"]:
         artwork = bool(surface.get("asset"))
-        area = content_area(scene, artwork=artwork)
-        if show_summary and area[3] - area[1] < 265:
+        area = style_area if style or tabletop else content_area(scene, artwork=artwork)
+        if not style and not tabletop and show_summary and area[3] - area[1] < 265:
             for item in scene["layers"]:
                 if item.get("template_field") == "subtitle" and not item.get("locked") and item["text"] == summary:
                     item["text"] = ""
             area = content_area(scene, artwork=artwork)
-        elements, groups = build_motion(row, area, theme, ratio, image, seconds=seconds, anchor=anchor,
-                                        limit=60 - len(scene["layers"]), approved=approved)
+        if actor:
+            if interaction:
+                bounds = (1081, 525, 230, 278)
+            else:
+                left, top, right, bottom = area
+                width = (right-left)*.23
+                bounds = (right-width, top-58, width, bottom-top+52)
+                area = (left, top, right-width-32, bottom)
+            avatar, actor_group = character_motion.draw(actor["name"], actor["look"],
+                                                         bounds, row, anchor, seconds)
+            scene["layers"].extend(avatar)
+            scene["groups"].append(actor_group)
+            character_motion.add_effect(scene["layers"], actor_group["id"], bounds, row, anchor, seconds, theme["detail"])
+        if performers and not routed:
+            area = story_cast(scene, row, area, theme, interaction, clock, anchor, seconds)
+        if not software and row.get("vector"):
+            area = asset_router.place(scene, row["vector"], area, theme, anchor, seconds)
+        limit = m.MAX_LAYERS - len(scene["layers"])
+
+        def body(box, capacity):
+            elements, groups = build_motion(row, box, theme, ratio, image, seconds=seconds, anchor=anchor,
+                                            limit=capacity, approved=approved, style=style, spec=spec,
+                                            components=components)
+            if style and not routed and not any(group.get("motion_asset") for group in groups):
+                apply_style_to_panels(elements, style, seconds)
+            return elements, groups
+
+        def uncovered(elements):
+            visible = [
+                item["text"] for item in scene["layers"] + elements
+                if item["type"] == "text" and not item.get("hidden")]
+            if "放大镜" not in row.get("spoken", "") and any(item["name"] == "核验焦点" for item in elements):
+                visible.append("放大镜")
+            return storyboard_visuals.missing_terms(list(dict.fromkeys(required)), visible)
+
+        elements, groups = body(area, limit)
+        if missing := uncovered(elements):
+            height = min(88, (area[3] - area[1]) * .32)
+            box = (*area[:3], area[3] - height - 7)
+            elements, groups = body(box, limit - 1)
+            if missing := uncovered(elements):
+                elements.append(keyword_layer(missing, area, theme, ratio, height))
+        if verification := next((group for group in groups if group.get("motion_component") == "paper-verification"), None):
+            verdict_at = max(item["start"] for item in elements
+                             if item["group"] == verification["id"] and item["name"] == "纸卡内容")
+            title = main_title(scene["layers"])
+            if title and mg_components.CHECK_RESULT.search(title.get("text", "")):
+                title["start"] = max(title.get("start", 0), verdict_at)
         scene["layers"].extend(elements)
         scene["groups"].extend(groups)
+        if paper and elements:
+            paper["start"] = min(item.get("start", 0) for item in elements)
+    elif paper and headline:
+        # A standalone topic needs no empty worksheet behind it.
+        scene["layers"].remove(paper)
+        topic = main_title(scene["layers"])
+        topic.update(y=394, h=220, align="center", size=112 if len(headline) <= 12 else 78)
+        for item in scene["layers"]:
+            if item["name"] == "标题短线":
+                item.update(x=960-item["w"]/2, y=364)
+    if style and style.get("art") and not (media_focused or software):
+        if (len(scene["layers"]) == 2 and components and components[0] in code_styles.COMPONENTS
+                and not (image or actor or performers)):
+            code_styles.title_only(scene, style["art"], scene["groups"][0]["id"], style_area, colors)
+        code_styles.compose_focus(scene, ratio)
+    if style or software or source.get("shot_spec"):
+        for item in scene["layers"]:
+            if "id" not in item:
+                item["id"] = m.uid()
+        scene["mg"] = {"style": style["id"] if style else "", "layers": [item["id"] for item in scene["layers"]],
+                       "source": mg_specs.source_fields({**source, "shot_spec": spec} if style else source)}
+    if tabletop:
+        scene.setdefault("caption_style", {"color": desk_explainer.INK, "top": 922, "size": 50, "weight": 600})
     return {**scene, "id": m.uid(), "name": headline or "镜头", "duration": seconds}

@@ -1,11 +1,12 @@
-const base = new URL('.', import.meta.url).pathname;
+const base = new URL('.', import.meta.url).pathname.replace(/\/ui\/[a-f0-9]{16}\/$/, '/');
 export const studioSpace = new URLSearchParams(globalThis.location?.search || '').get('space') || '';
 const cookieCsrf = () => globalThis.document?.cookie.match(/(?:^|;\s*)__Host-studio-csrf=([A-Za-z0-9_-]{43})(?:;|$)/)?.[1];
 const pageCsrf = cookieCsrf();
 const authEvents = globalThis.window && window === window.top && typeof BroadcastChannel === 'function'
   ? new BroadcastChannel('taoke-studio:auth') : null;
+const loginPage = (next = '') => studioPath('/login?' + new URLSearchParams({manual:'1', ...(next && {next})}));
 authEvents?.addEventListener('message',event=>{
-  if(event.data==='signed-out'&&!cookieCsrf())location.replace(studioPath('/login'));
+  if(event.data==='signed-out'&&!cookieCsrf())location.replace(loginPage());
 });
 globalThis.window?.addEventListener('pageshow', event => {
   if (event.persisted && pageCsrf !== cookieCsrf()) location.reload();
@@ -21,7 +22,7 @@ export const chatScopeKey = id => 'taoke-studio:editor-chat-scope:' + (accountId
 export function checkStudioSession(status) {
   if (status !== 401) return;
   const next = '/' + location.pathname.slice(base.length) + location.search;
-  window.top.location.assign(studioPath('/login?' + new URLSearchParams({next})));
+  window.top.location.assign(loginPage(next));
 }
 
 export function studioCsrf() {
@@ -36,14 +37,38 @@ export async function studioFetch(url, options) {
   return response;
 }
 
+export async function studioApi(path, body) {
+  const response = await studioFetch(studioPath('/api/' + path), body === undefined ? undefined : {
+    method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body)
+  });
+  const {status} = response;
+  let data;
+  try {
+    data = await response.json();
+  } catch {
+    // A proxy timeout, a login page or a truncated body is not an API result.
+  }
+  if (response.ok && data !== undefined) return data;
+  const message = status === 401 || response.redirected && /\/login(\?|$)/.test(response.url)
+    ? '登录已失效，请重新登录后继续。'
+    : status === 413 ? '提交内容超过服务器限制，请缩小后重试。'
+    : [408,504,524].includes(status) ? '服务器响应超时，请返回对话查看任务进度。'
+    : status >= 500 ? '服务器暂时不可用，请稍后返回对话查看结果。'
+    : '服务器没有返回有效的处理结果，请检查连接或登录状态。';
+  const error = Error(typeof data?.error === 'string' ? data.error : message + '（HTTP ' + status + '）');
+  error.status = status;
+  error.retryable = status >= 500 || status === 408 || status === 429 || response.ok && !response.redirected;
+  throw error;
+}
+
 export async function signOutStudio() {
   const token = cookieCsrf();
   const headers = {'Content-Type':'application/json'};
   if (token) headers['X-Studio-CSRF'] = token;
   const response = await fetch(studioPath('/api/auth/logout'), {method:'POST', headers, body:'{}'});
-  if (!response.ok) throw Error((await response.json()).error || '退出 Studio 失败');
+  if (!response.ok) throw Error((await response.json().catch(()=>null))?.error || '退出 Studio 失败');
   authEvents?.postMessage('signed-out');
-  window.top.location.replace(studioPath('/login'));
+  window.top.location.replace(loginPage());
 }
 
 export function newId() {

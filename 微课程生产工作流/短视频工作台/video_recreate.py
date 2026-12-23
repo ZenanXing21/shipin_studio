@@ -19,7 +19,7 @@ import video_import
 FPS = 2
 MAX_SCENES = 30
 FRAME_SAMPLE = .88
-RECREATION_VERSION = 4
+RECREATION_VERSION = 5
 
 
 def find_cuts(source, ratio):
@@ -310,6 +310,8 @@ def scene_from_frame(data, seconds, assets):
     from PIL import Image
 
     raw, design, earlier = data
+    if design.get("preserve_source") is True:
+        raise ValueError("文字与画面无法干净分离，本镜保留原始运动。")
     with Image.open(BytesIO(raw)) as picture:
         frame = picture.convert("RGB")
     if earlier:

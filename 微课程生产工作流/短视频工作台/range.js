@@ -124,12 +124,10 @@ export function rangeController({get, apply, preview, chat, changed, seek, repor
     if (value) {
       $('range-pane').hidden = false;
       $('inspector').hidden = true;
-      $('inspector-title').textContent = 'AI 修改';
       showScope();
     } else {
       $('range-pane').hidden = true;
       $('inspector').hidden = false;
-      $('inspector-title').textContent = '属性检查器';
       clearProposal();
     }
     decorate();updateChat();

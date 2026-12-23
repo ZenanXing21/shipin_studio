@@ -83,16 +83,22 @@ def interpret(markdown, ratio, reference=None, *, artwork=False, video_reference
             _, model = providers.analyze_video_frame(jpeg.getvalue(), PLAN, prompt, timeout=14)
     except (ValueError, OSError):
         model = None
-    if model is None:
-        notes.append("设计模型暂不可用，已按文稿字段生成可编辑版式。" if markdown.strip()
-                     else "视觉模型暂不可用，已按参考图配色生成可编辑版式。")
+    if not model:
+        if markdown.strip():
+            notes.append("设计模型暂不可用，已按文稿字段生成可编辑版式。")
+        else:
+            notes.append("已提取参考图配色。" if artwork else "已将参考图和占位文字放入草稿。")
     model = model or {}
     plan = {}
     for field, limit in {"name": 100, "header": 110, "title": 140, "subtitle": 240, "footer": 110,
                          "watermark": 16, "image": 2400}.items():
         value = model.get(field)
         plan[field] = (exact[field] if exact[field] is not None else value.strip() if isinstance(value, str) else "")[:limit]
-    plan["name"] = plan["name"] or (reference["title"].rsplit(".", 1)[0][:100] if reference else "") or heading[:100] or plan["title"][:100] or "Markdown 模板"
+    if not model and markdown.strip() and not heading and not any(exact.values()):
+        plain = [re.sub(r"^[ \t]*(?:[-*+]\s+)?", "", line).strip() for line in markdown.splitlines() if line.strip()]
+        plan["title"] = plain[0][:140]
+        plan["subtitle"] = "\n".join(plain[1:4])[:240]
+    plan["name"] = plan["name"] or (reference["title"].rsplit(".", 1)[0][:100] if reference else "") or heading[:100] or plan["title"][:100] or "设计模板"
     if exact["title"] is None:
         label_like = bool(re.search(r"模板|规范|设计稿|说明", plan["title"] or heading))
         plan["title"] = plan["title"] or (heading[:140] if heading and not label_like else "课程标题")
@@ -156,7 +162,7 @@ def make_template(plan, ratio, background, index):
                                 "scenes": [{"name": "内容版式", "duration": 6, "bg": plan["shade"], "layers": layers}]}, index)
 
 
-def make_native_template(plan, ratio, index):
+def make_native_template(plan, ratio, index, picture=None):
     x, width = {"left": (130, 1100), "center": (240, 1440), "right": (750, 1030)}[plan["layout"]]
     if ratio == "9:16":
         x, width = 150, 1620
@@ -165,6 +171,10 @@ def make_native_template(plan, ratio, index):
                 "subtitle": (x, 211, width, 65, 36), "footer": (90, 955, 1660, 75, 35),
                 "watermark": (1080, 260, 740, 680, 470)}
     layers = []
+    if picture:
+        defaults["title"] = (150, 100, 1620, 140, 76)
+        layers.append({"type": "image", "name": "参考图", "asset": picture["id"], "fit": "contain",
+                       "x": 150, "y": 315, "w": 1620, "h": 615})
     for field in ["watermark", *FIELDS]:
         if field == "watermark" and not plan[field]:
             continue
@@ -185,7 +195,7 @@ def make_native_template(plan, ratio, index):
         else:
             layers.append(field_layer(field, plan[field], *geometry, ink,
                                       align=alignment if field in {"title", "subtitle"} else "left"))
-    title = next(layer for layer in layers if layer["template_field"] == "title")
+    title = next(layer for layer in layers if layer.get("template_field") == "title")
     rule = {"type": "shape", "name": "标题细线", "x": title["x"], "y": min(880,title["y"]+title["h"]+8),
             "w": 120, "h": 3, "color": plan["accent"]}
     layers.append(rule)
@@ -215,7 +225,7 @@ def draft(markdown, ratio, index, reference=None, *, mode="native", video_refere
     if ratio not in {"16:9", "9:16"}:
         raise ValueError("请选择 16:9 或 9:16 画幅")
     if not isinstance(markdown, str) or len(markdown) > 12000 or (not markdown.strip() and reference is None):
-        raise ValueError("请输入 1–12000 字的 Markdown 设计稿，或导入参考图")
+        raise ValueError("请输入 1–12000 字的设计说明，或导入参考图")
     if mode not in {"native", "artwork"}:
         raise ValueError("请选择可编辑版式或生图底图")
     spec = layouts.fixed_spec(markdown, explicit_fields(markdown))
@@ -224,7 +234,8 @@ def draft(markdown, ratio, index, reference=None, *, mode="native", video_refere
         return layouts.standard_project(spec, index, logo), None, ["已按规范的 16:9 固定版位生成，可编辑文字与背景字。"]
     if mode == "native":
         plan, notes = interpret(markdown, ratio, reference, video_reference=video_reference)
-        return make_native_template(plan, ratio, index), None, notes
+        picture = reference if notes and not markdown.strip() else None
+        return make_native_template(plan, ratio, index, picture), None, notes
     plan, notes = interpret(markdown, ratio, reference, artwork=True, video_reference=video_reference)
     focus = {"left": "右半边，左半边保留低细节留白", "right": "左半边，右半边保留低细节留白",
              "center": "画面四周，中央保留低细节留白"}[plan["layout"]]
@@ -252,6 +263,18 @@ def draft(markdown, ratio, index, reference=None, *, mode="native", video_refere
     asset = m.find_asset(item["id"])
     project = make_template(plan, ratio, item["id"], {**index, item["id"]: asset})
     return project, asset, notes
+
+
+def motion_master(brief, ratio, index, reference=None):
+    """Create the shared visual frame for content-driven scenes."""
+    plan, notes = interpret(brief, ratio, reference)
+    fields = explicit_fields(brief)
+    plan.update(title="课程标题", subtitle="", slots={})
+    for name in ("header", "footer", "watermark"):
+        plan[name] = fields[name] or ""
+    if not fields["name"]:
+        plan["name"] = "自定义动效风格"
+    return make_native_template(plan, ratio, index), notes
 
 
 def demo_text(html, class_name):

@@ -1,10 +1,16 @@
-import {clamp,duration,shotAt,shotStart,shotWindows,position,paint,makeStage,overrideAt,layerText,paintShape,pathShapes} from './scene.js';
+import {mountIcons,icon as controlIcon} from './components/icons.js';
+import {animated,clamp,duration,shotAt,shotStart,shotWindows,position,paint,makeStage,overrideAt,shotBackground,captionAt,placeCaption,
+  layerText,paintShape,pathShapes,mirrorTarget,mirrorHorizontally} from './scene.js';
 import {rangeController} from './range.js';
-import {chatScopeKey,newId as id,setStudioAccount,signOutStudio,studioFetch,studioPath} from './web-paths.js';
+import {locateCrop} from './crop-match.js';
+import {chatScopeKey,newId as id,setStudioAccount,signOutStudio,studioApi as api,studioPath} from './web-paths.js';
 import {editableTemplateLayers,mountTemplateBuilder,setTemplateText,templateFieldValue,
-  templateLibraryChanged,templateThumbnail,watchTemplateLibrary} from './template-builder.js';
+  templateLibraryChanged,templateThumbnail,useTemplateAssets,watchTemplateLibrary} from './template-builder.js';
+import {showMotionTemplate} from './motion-template-ui.js';
 import {showVideoHistory} from './collaboration-ui.js';
-import {assetFolders,assetInFolder,chooseAssetDirectory,uploadAsset} from './asset-library.js';
+import {assetFolders,assetInFolder,chooseAssetDirectory,formatUploadSize,uploadAsset,uploadedAssets} from './asset-library.js';
+
+mountIcons();
 
 const $ = id => document.getElementById(id);
 const copy = value => structuredClone(value);
@@ -31,12 +37,14 @@ function parseTimecode(value){
 }
 const byId = (items, key) => items.find(item => item.id === key);
 let project, projectId, projects = [], assets = [], templates = [], providers = {};
-let folder = 'taoke';
+let characterControls;
+let folder = 'taoke', uploadLimit;
 let fingerprint;
 let teamSpace=null, studioUser=null, activeEditor=null, lastInteraction=Date.now();
 const canEditTimeline=()=>!teamSpace?.id||(teamSpace.can_edit&&activeEditor?.id===studioUser?.id);
 const collapsed = new Set();
 let stage, time = 0, selected = '', activeAudio = '', playing = false, startedAt = 0, startTime = 0, animation = 0;
+let areaPicker, boxedScope;
 let panel = 'media', mediaKind = '全部', refs = [], draft, undo = [], redo = [], dirty = false, revision = 0, saving;
 let shownShot = '', noticeTimer, scrollOffset = 0;
 let wanTimer, wanSequence = 0, wanRequest;
@@ -46,17 +54,21 @@ let timelineDragging = false, snapEnabled = true;
 let timelineFollow = true;
 let copilotReady = false;
 let copilotPreview = null;
+let colorPreview = null, backgroundPreview = null;
 const sounds = new Map();
 const rowWidth = 132;
 const shapes = [
   ['rect','矩形',450,180],['pill','胶囊形',420,112],['ellipse','圆形',172,172],
   ['triangle','三角形',180,156],['diamond','菱形',166,166],['hexagon','六边形',210,165],
   ['arrow','箭头',280,75],['line','线段',420,35],['ring','圆环',178,178],
-  ['arc','弧形箭头',225,225],['check','对勾',152,120],
+  ['arc','弧形箭头',225,225],['gauge','进度弧',220,220],['route','曲线连线',360,125],
+  ['outline-rect','描边矩形',320,180],
+  ['spark','四角星',130,130],['pointer','界面光标',60,74],['check','对勾',152,120],
 ];
 const motionOptions = [
   ['none','无'],['fade','淡入'],['rise','上移淡入'],['slide','滑入'],['reveal','擦入'],
-  ['zoom','缩放聚焦'],['pop','弹性入场'],['flip','翻牌展开'],
+  ['iris','圆形展开'],['zoom','缩放聚焦'],['pop','弹性入场'],['flip','翻牌展开'],
+  ['center-wipe','中心展开'],['diagonal-wipe','斜向擦入'],['stamp','印章落下'],
 ];
 
 function node(tag, text, className) {
@@ -80,21 +92,10 @@ function notify(text) {
 function showActionError(error) {
   if (!error?.saveFeedback) notify(error.message);
 }
-async function api(path, value) {
-  const response = await studioFetch(studioPath('/api/' + path), value === undefined ? undefined : {
-    method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(value)
-  });
-  const data = await response.json().catch(error => { if (response.ok) throw error; return null; });
-  if (!response.ok) {
-    const error = new Error(data?.error || ('请求失败 ' + response.status));
-    error.status = response.status;
-    throw error;
-  }
-  return data;
-}
 function edit(mutator, automatic = false) {
   if(!canEditTimeline()){notify(activeEditor?activeEditor.name+' 正在编辑，可先预览':'请先点「开始编辑」');return;}
   copilotPreview = null;
+  colorPreview = null;
   const before = copy(project);
   mutator();
   const updated = remember(before,automatic);
@@ -160,12 +161,14 @@ function history(from, to) {
   if(!canEditTimeline())return;
   if (!from.length) return;
   pause();
+  if(areaPicker)clearArea();
+  colorPreview = null;
   const previousScope=timingScope();
   timelineSelection = undefined;activeAudio='';
   const previous = from.pop();
   to.push({project,automatic:previous.automatic});
   project = previous.project;
-  if(previousScope?.clip?.id)restoreTimingSelection(previousScope);
+  if(previousScope?.clip)restoreTimingSelection(previousScope);
   changed();
   time = clamp(time,0,duration(project));
   render();
@@ -174,6 +177,8 @@ function history(from, to) {
 }
 function reset(data) {
   pause();
+  colorPreview = null;
+  backgroundPreview = null;
   if (projectId !== data.id) {
     setCopilot(false);
     copilotReady = false;
@@ -211,7 +216,9 @@ function drawProjects() {
   $('projects').replaceChildren(...projects.map(item => new Option(item.name,item.id,item.id === projectId,item.id === projectId)));
 }
 async function load(key) {
-  const state = await api('state' + (key ? '?project=' + encodeURIComponent(key) : ''));
+  const sourceFolder = new URLSearchParams(location.search).get('folder');
+  const query = key ? {project:key} : sourceFolder ? {folder:sourceFolder} : {};
+  const state = await api('state?' + new URLSearchParams(query));
   setStudioAccount(state.account);
   teamSpace=state.space;studioUser=state.account;activeEditor=state.editor;
   if(teamSpace?.id&&teamSpace.can_edit&&!activeEditor){
@@ -220,6 +227,11 @@ async function load(key) {
   }
   $('studio-signout').hidden = !state.account;
   assets = state.assets; templates = state.templates; providers = state.providers;
+  characterControls = state.character_controls;
+  uploadLimit=state.upload_limit;
+  const uploadHint=$('asset-upload-limit');
+  uploadHint.hidden=!uploadLimit;
+  uploadHint.textContent=uploadLimit?`单文件上限 ${formatUploadSize(uploadLimit)}`:'';
   $('provider').replaceChildren(new Option('自动','auto'),new Option('本地规则草稿','local'));
   for (const [provider,label] of [['bailian','阿里百炼 · 千问'],['deepseek','DeepSeek'],['ark','火山方舟']]) {
     const option = new Option(label + (providers[provider] ? '' : ' · 未配置'),provider);
@@ -279,7 +291,7 @@ window.addEventListener('keydown',()=>{lastInteraction=Date.now();},true);
 setInterval(refreshEditing,20000);
 function showTab(name) {
   panel = name;
-  for (const button of document.querySelectorAll('[data-tab]')) {
+  for (const button of document.querySelectorAll('.tabs button[data-tab]')) {
     button.setAttribute('aria-pressed', String(button.dataset.tab === panel));
     $('tab-' + button.dataset.tab).hidden = button.dataset.tab !== panel;
   }
@@ -309,7 +321,7 @@ async function newProject() {
 }
 function drawMedia() {
   const query = $('search').value.trim().toLowerCase();
-  const available = assets.filter(item => item.reusable !== false);
+  const available = assets.filter(item => !item.library_hidden && item.reusable !== false);
   const directory = $('media-directory');
   const paths = assetFolders(available), selected = directory.value;
   directory.replaceChildren(new Option('全部文件夹',''),...paths.map(path=>new Option(path,path)));
@@ -348,7 +360,7 @@ async function watchWan(sequence, job) {
       target.append(node('small',labels[job.status]));
       wanTimer = setTimeout(() => watchWan(sequence),5000);
     } else if (job.status === 'done') {
-      setAsset(job.asset);
+      if(!byId(assets,job.asset.id))setAsset(job.asset);
       const preview = node('video');
       preview.src=studioPath(job.asset.url);preview.controls=true;preview.preload='metadata';
       target.append(preview,action('用作当前镜头主画面',()=>{
@@ -358,6 +370,14 @@ async function watchWan(sequence, job) {
         pause();edit(()=>{shot.asset=job.asset.id;shot.offset=0;});
         notify('已应用到当前镜头');
       }));
+      if(canEditTimeline()&&byId(assets,job.asset.id)?.library_hidden){
+        const collect=action('加入资产库',async()=>{
+          const item=await api('asset-collect',{folder,id:projectId,asset:job.asset.id});
+          setAsset(item);collect.replaceWith(node('small','已收录'));
+          notify('已加入项目资产库');
+        });
+        target.append(collect);
+      }
     } else if (job.error) {
       target.append(node('small',job.error));
       if (job.status === 'paused') target.append(action('继续查询',async()=>{
@@ -435,36 +455,105 @@ async function upload(files,toFolder=folder,skipped=0) {
   let imported=0;
   for (const file of files) {
     try {
-      const item=await uploadAsset(file,toFolder);
-      if(folder===toFolder)setAsset(item);
-      imported++;
+      const result=await uploadAsset(file,toFolder,uploadLimit);
+      const items=uploadedAssets(result);
+      if(folder===toFolder)for(const item of items)setAsset(item);
+      imported+=items.length;
+      skipped+=result.skipped||0;
     } catch (err) {failures.push(file.name + '：' + err.message);}
   }
-  notify([`已导入 ${imported}/${files.length} 项素材`,skipped?`跳过 ${skipped} 个不支持的文件`:'',...failures]
+  notify([imported?`已导入 ${imported} 项素材`:'',skipped?`跳过 ${skipped} 个文件`:'',...failures]
     .filter(Boolean).join(' · '));
 }
 function drawTemplates() {
   const target = $('templates');
-  target.className = 'template-grid';
-  if(!templates.length){target.replaceChildren(node('p','暂无模板','muted'));return;}
-  target.replaceChildren(...templates.map(item => {
+  const motions=node('details',undefined,'editor-motion-templates');
+  motions.open=target.querySelector('.editor-motion-templates')?.open||false;
+  const layouts=node('div',undefined,'template-grid'), components=node('div',undefined,'template-grid');
+  const defaults=node('div',undefined,'template-grid');
+  for(const item of templates){
+    if(item.style_pack)continue;
     const card = node('div',undefined,'asset');
     const tools=node('div',undefined,'template-card-actions');
-    card.append(templateThumbnail(item,folder,api),node('strong',item.title),action('插入镜头',async () => {
+    card.append(templateThumbnail(item,folder,api),node('strong',item.title));
+    if(item.motion){
+      card.append(node('small',`${item.category} · ${item.seconds} 秒`));
+      card.append(action(teamSpace?.can_edit===false?'预览':'套用模板',()=>showEditableMotionTemplate(item)));
+      if(teamSpace?.can_edit!==false)card.append(action('插入镜头',()=>showEditableMotionTemplate(item,true)));
+      components.append(card);
+      continue;
+    }
+    card.append(action('插入镜头',async () => {
       pause();
       if (project.ratio !== item.ratio) throw new Error('画布比例不同，请新建匹配比例的项目或切换项目画布');
+      if(item.animated)return showEditableMotionTemplate(item,true);
+      const current=projectId;
       const source=await templateWithText(item);
-      if(source)append(source);
+      if(source&&await prepareTemplate(item,current))append(source);
     }),action('套用模板',async () => {
       pause();
+      if(item.animated)return showEditableMotionTemplate(item);
       await save();
+      if(!await prepareTemplate(item,projectId))return;
       location.assign(studioPath('/?'+new URLSearchParams({folder,template:item.id})));
     }),
     action('@ 引用',() => addRef({...item,kind:'模板'})));
-    tools.append(action('编辑',()=>editLibraryTemplate(item)),action('删除',()=>deleteLibraryTemplate(item),'small danger'));
-    card.append(tools);
-    return card;
-  }));
+    if(!item.immutable){
+      tools.append(action('编辑',()=>editLibraryTemplate(item)),action('删除',()=>deleteLibraryTemplate(item),'small danger'));
+      card.append(tools);
+    }
+    (item.builtin?defaults:layouts).append(card);
+  }
+  if(!layouts.childElementCount)layouts.append(node('p','此工作区还没有自制模板','muted'));
+  const search=node('input');
+  search.type='search';search.placeholder='搜索动效，如粒子、轨道、步骤';
+  search.setAttribute('aria-label','搜索动效组件');
+  search.value=target.querySelector('.editor-motion-templates input')?.value||'';
+  const count=node('small',undefined,'muted');
+  search.oninput=()=>{
+    const query=search.value.trim().toLowerCase();
+    let hits=0;
+    for(const card of components.children){
+      card.hidden=!card.textContent.toLowerCase().includes(query);
+      if(!card.hidden)hits++;
+    }
+    count.textContent=hits?'共 '+hits+' 个动效组件':'未找到匹配的动效';
+  };
+  search.oninput();
+  motions.append(node('summary','动效组件'),search,count,components);
+  target.replaceChildren(node('strong','自制模板'),layouts);
+  if(defaults.childElementCount)target.append(node('strong','内置版式'),defaults);
+  if(components.childElementCount)target.prepend(motions);
+}
+async function prepareTemplate(item,current){
+  if(current!==projectId)return false;
+  const required=await useTemplateAssets(api,folder,item);
+  if(current!==projectId)return false;
+  for(const material of required)setAsset(material);
+  return true;
+}
+async function showEditableMotionTemplate(item,insert=false){
+  const sourceFolder=folder, current=projectId;
+  if(insert&&!canEditTimeline())throw Error('请先取得当前视频的编辑权');
+  const template=await api('template',{folder:sourceFolder,id:item.id,detail:true,ratio:insert?project.ratio:item.ratio});
+  if(current!==projectId)return;
+  pause();
+  showMotionTemplate({template,assets,insert,
+    async upload(file){
+      const uploaded=await uploadAsset(file,sourceFolder,uploadLimit);
+      if(folder===sourceFolder)setAsset(uploaded);
+      return uploaded;
+    },
+    onApply:teamSpace?.can_edit===false?null:async draft=>{
+      if(insert){
+        if(!canEditTimeline()||current!==projectId)throw Error('请在可编辑的当前视频中插入镜头');
+        if(await prepareTemplate(item,current))append(draft,true);
+      }else{
+        await save();
+        const result=await api('new',{folder:sourceFolder,template:item.id,draft});
+        location.assign(studioPath('/editor?'+new URLSearchParams({project:result.id})));
+      }
+    }});
 }
 async function templateWithText(item) {
   const source=await api('template',{folder,id:item.id});
@@ -481,7 +570,7 @@ async function templateWithText(item) {
 }
 const openTemplateBuilder=mountTemplateBuilder({api,
   async upload(file,sourceFolder){
-    const item=await uploadAsset(file,sourceFolder);
+    const item=await uploadAsset(file,sourceFolder,uploadLimit);
     if(sourceFolder===folder)setAsset(item);
     return item;
   },
@@ -510,7 +599,8 @@ async function editLibraryTemplate(item){
 }
 async function deleteLibraryTemplate(item){
   const sourceFolder=folder;
-  if(!await inputDialog('从模板库删除「'+item.title+'」？',[],'删除模板'))return;
+  if(!await inputDialog('从模板库删除「'+item.title+'」？',[],'删除模板',
+    item.builtin?'此项目将不再展示该版式。':'本工作区所有项目将无法再选用此模板，已生成的视频保留。'))return;
   await api('template-delete',{folder:sourceFolder,id:item.id,revision:item.revision});
   if(sourceFolder===folder)updateTemplates(templates.filter(record=>record.id!==item.id));
   templateLibraryChanged(sourceFolder);notify('模板已删除');
@@ -521,15 +611,15 @@ function updateTemplates(items){
   refs=refs.filter(item=>item.kind!=='模板'||current.has(item.id)).map(item=>({...item,...current.get(item.id)}));
   drawTemplates();drawReferences();
 }
-watchTemplateLibrary(async sourceFolder=>{
-  if(sourceFolder!==folder)return;
+watchTemplateLibrary(async ()=>{
+  const sourceFolder=folder;
   try{
     const data=await api('folder?id='+encodeURIComponent(sourceFolder));
     if(sourceFolder===folder)updateTemplates(data.templates);
   }catch(error){notify(error.message);}
 });
 function allRefs() {
-  return [...assets.filter(item => item.reusable !== false && ['图片','文档'].includes(item.kind)),
+  return [...assets.filter(item => !item.library_hidden && item.reusable !== false && ['图片','文档'].includes(item.kind)),
     ...templates.map(item => ({...item,kind:'模板'}))];
 }
 function addRef(item, fragment) {
@@ -587,7 +677,7 @@ async function createFromDraft(source) {
   reset(await api('new',{folder,draft:source}));
   notify('已创建项目');
 }
-function append(source) {
+function append(source, automatic = false) {
   if (source.ratio !== project.ratio) throw new Error('草稿与项目画布比例不同');
   const limit=timelineLimits(project);
   if (round(duration(project)+duration(source)) > limit.seconds || project.scenes.length + source.scenes.length > limit.shots) {
@@ -610,7 +700,7 @@ function append(source) {
     }));
     if (positioned) project.canvas_duration = round(end+duration(source));
     time = end;clearSelection();
-  });
+  },automatic);
 }
 function blankLayer(kind, shot, item) {
   return {id:id(),type:kind,name:item?.title || (kind === 'text' ? '文字' : '矩形'),text:kind === 'text' ? '输入文字' : '',
@@ -621,7 +711,7 @@ function blankLayer(kind, shot, item) {
 function addLayer(kind,item,appearance={}) {
   pause();
   const {shot,local} = shotAt(project,time);
-  if (shot.layers.length >= 60) throw new Error('单个镜头最多 60 个元素');
+  if (shot.layers.length >= 96) throw new Error('单个镜头最多 96 个元素');
   const layer = {...blankLayer(kind,shot,item),...appearance};
   if (kind === 'text'||kind === 'shape') layer.start = round(Math.min(shot.duration - .02,local));
   const current = byId(shot.layers,selected);
@@ -636,7 +726,7 @@ function openShapePicker() {
   const options=shapes.map(([shape,name,w,h])=>{
     const button=action(name,()=>{
       dialog.close();
-      const flexible=['ellipse','triangle','diamond','hexagon','ring','arc','check'].includes(shape);
+      const flexible=['ellipse','triangle','diamond','hexagon','ring','arc','gauge','spark','pointer','check'].includes(shape);
       const width=round(w*(project.ratio==='9:16'&&flexible?256/81:1));
       addLayer('shape',undefined,{name,shape,w:width,h,x:round((1920-width)/2),y:round((1080-h)/2),
         ...(pathShapes.has(shape)?{motion:'trace',motion_ease:'smooth',motion_duration:.55}:{})});
@@ -663,7 +753,7 @@ function selectOptions(entries,value) {
 }
 function imageFields(placeholder, current) {
   const entries = placeholder ? [['',placeholder]] : [];
-  for (const item of assets.filter(entry=>entry.kind==='图片'&&(entry.reusable!==false||entry.id===current))) {
+  for (const item of assets.filter(entry=>entry.kind==='图片'&&(entry.id===current||!entry.library_hidden&&entry.reusable!==false))) {
     entries.push([item.id,item.title]);
   }
   const choices = selectOptions(entries,current);
@@ -673,7 +763,7 @@ function imageFields(placeholder, current) {
 async function selectedImage(choices,file,originalFolder) {
   const chosen=file.files[0];
   if (chosen&&!/\.(png|jpe?g|webp)$/i.test(chosen.name)) throw Error('请选择 PNG、JPEG 或 WebP 图片');
-  return chosen ? uploadAsset(chosen,originalFolder) : byId(assets,choices.value);
+  return chosen ? uploadAsset(chosen,originalFolder,uploadLimit) : byId(assets,choices.value);
 }
 async function addWatermark() {
   finishCanvasText();pause();
@@ -692,7 +782,7 @@ async function addWatermark() {
   kind.onchange();
   if (!await dialog||project!==original) return;
   const targets=scope.value==='all'?project.scenes:[shot];
-  if (targets.some(item=>item.layers.length>=60)) throw Error('有镜头已达到 60 个图层，请先腾出位置');
+  if (targets.some(item=>item.layers.length>=96)) throw Error('有镜头已达到 96 个图层，请先腾出位置');
   const image=kind.value==='image' ? await selectedImage(choices,file,originalFolder) : null;
   if (project!==original||!project.scenes.includes(shot)) return;
   if (kind.value==='image'&&!image) throw Error('请上传或选择水印图片');
@@ -721,14 +811,29 @@ async function sharedBackground() {
   finishCanvasText();pause();
   const original=project, originalFolder=folder, {shot}=shotAt(project,time);
   const background=project.background || shot.background;
-  const mode=selectOptions([['shared','全片统一'],['shot','使用各镜头背景']]);
+  const mode=selectOptions([['shared','全片统一'],['shot','使用各镜头背景']], 'shared');
   const color=node('input');color.type='color';color.value=background?.color||shot.bg;
   const {choices,file}=imageFields('仅使用底色',background?.asset||'');
   const fit=selectOptions([['cover','铺满画布'],['contain','显示完整图片']],background?.fit||'cover');
-  mode.onchange=()=>{for (const item of [color,choices,file,fit]) item.closest('label').hidden=mode.value==='shot';};
-  const dialog=inputDialog('统一背景',[['背景方式',mode],['底色',color],['项目背景图',choices],
-    ['上传背景图',file],['图片适配',fit]],'应用');
-  if (!await dialog||project!==original) return;
+  const preview=()=>{
+    const shared=mode.value==='shared';
+    for (const item of [color,choices,file,fit]) item.closest('label').hidden=!shared;
+    const value={color:color.value,...(choices.value?{asset:choices.value,fit:fit.value}:{})};
+    backgroundPreview={project:original,value:shared?value:undefined};
+    drawFrame();
+  };
+  const dialog=$('dialog');
+  dialog.classList.add('background-dialog');
+  const result=inputDialog('统一背景',[['背景方式',mode],['底色',color],['项目背景图',choices],
+    ['上传背景图',file],['图片适配',fit]],'保存背景');
+  color.oninput=color.onchange=mode.onchange=choices.onchange=fit.onchange=preview;
+  preview();
+  const confirmed=await result.finally(()=>{
+    backgroundPreview=null;
+    dialog.classList.remove('background-dialog');
+    if(project===original)drawFrame();
+  });
+  if (!confirmed||project!==original) return;
   const image=mode.value==='shared' ? await selectedImage(choices,file,originalFolder) : null;
   if (project!==original) return;
   if (image&&file.files.length) setAsset(image);
@@ -773,6 +878,7 @@ function drawLayers(shot,offset) {
       const row=action((layer.type==='text'?'T  ':'▪  ')+layer.name+(layerLocked(shot,layer)?' · 锁定':''),()=>{
         setSelection('layer',layer);
         seek(time<offset+layer.start||time>=offset+layer.end?offset+layer.start:time);
+        publishTimelineSelection();
         root.focus({preventScroll:true});
       },'layer-tree-row'+(selected===layer.id?' selected':''));
       row.style.paddingLeft=8+depth*13+'px';root.append(row);
@@ -805,15 +911,34 @@ function render() {
   $('undo').disabled = !undo.length;$('redo').disabled = !redo.length;
 }
 function drawFrame() {
-  const displayed = copilotPreview?.project || range.project() || project;
+  const base = copilotPreview?.project || range.project() || project;
+  const displayed = backgroundPreview?.project === base ? {...base,background:backgroundPreview.value} : base;
   const at = copilotPreview?.time ?? time;
   const {shot,gap} = shotAt(displayed,at);
   const frameKey = gap ? 'gap:'+shot.id : shot.id;
+  $('pick-area').disabled=gap||!canEditTimeline()||!!copilotPreview||!!range.project();
+  if(areaPicker && (!areaPicker.isConnected || areaPicker.dataset.shot!==frameKey || playing ||
+      (boxedScope && (at<boxedScope.start || at>=boxedScope.end)))) {
+    clearArea();
+    publishTimelineSelection();
+  }
   if (shownShot !== frameKey) {
     shownShot = frameKey;
-    if (!shot.layers.some(layer => layer.id === selected)) selected = '';
+    if (selected && !shot.layers.some(layer => layer.id === selected)) {
+      selected = '';
+      publishTimelineSelection();
+    }
   }
-  paint(stage,displayed,at,key => studioPath('/media/' + key),playing || copilotPreview ? '' : selected);
+  paint(stage,displayed,at,key => studioPath('/media/' + key),playing || copilotPreview ? '' : selected,
+    colorPreview?.project === base ? colorPreview : null);
+  const subtitle=stage.querySelector('.subtitle');
+  if(subtitle){
+    const editable=canEditTimeline()&&!copilotPreview&&!range.project();
+    const cue=timelineSelection?.kind==='caption'&&timelineSelection.item;
+    subtitle.toggleAttribute('data-draggable',editable);
+    subtitle.classList.toggle('selected-caption',editable&&!playing&&cue&&at>=cue.start&&at<cue.end);
+    subtitle.title=editable?'拖动任意一句，整轨字幕一起移动 · 按住 Alt 暂停吸附':'';
+  }
   drawResizeHandles(shot);
   if (canvasText) positionCanvasText(canvasText);
   $('shot-name').textContent = (copilotPreview?'提案预览 · ':'')+(gap?'空白画面':shot.name);
@@ -1055,7 +1180,9 @@ function px() {return Number($('zoom').value);}
 function writeKey(layer,t,x,y) {
   t = clamp(round(t),layer.start,Math.max(layer.start,layer.end-.001));
   const prior=layer.keys.find(key=>key.t===t);
-  layer.keys = layer.keys.filter(key => key.t !== t).concat({...prior,t,x:round(x),y:round(y)}).sort((a,b) => a.t-b.t);
+  const key={...prior,t,x:round(x),y:round(y)};
+  layer.keys = layer.keys.filter(row => row.t !== t).concat(key).sort((a,b) => a.t-b.t);
+  return key;
 }
 function updateXY(layer,t,x,y) {
   x = clamp(round(x),-1920,3840);y = clamp(round(y),-1080,2160);
@@ -1078,16 +1205,19 @@ function beginDrag(event,move,finish,cancel) {
   const target = event.currentTarget;
   target.setPointerCapture(event.pointerId);
   const x = event.clientX,y = event.clientY;
-  const onMove = e => move(e.clientX-x,e.clientY-y,e);
+  const onMove = e => {if(e.pointerId===event.pointerId)move(e.clientX-x,e.clientY-y,e);};
   const onEnd = e => {
+    if(e.pointerId!==event.pointerId)return;
     target.removeEventListener('pointermove',onMove);
     target.removeEventListener('pointerup',onEnd);
     target.removeEventListener('pointercancel',onEnd);
-    if (e.type === 'pointercancel') cancel?.();else finish(e.clientX-x,e.clientY-y,e);
+    target.removeEventListener('lostpointercapture',onEnd);
+    if (e.type === 'pointerup') finish(e.clientX-x,e.clientY-y,e);else cancel?.();
   };
   target.addEventListener('pointermove',onMove);
   target.addEventListener('pointerup',onEnd);
   target.addEventListener('pointercancel',onEnd);
+  target.addEventListener('lostpointercapture',onEnd);
 }
 function nearestSnap(anchors,marks,delta,tolerance) {
   let best=null;
@@ -1099,19 +1229,8 @@ function nearestSnap(anchors,marks,delta,tolerance) {
   }
   return best;
 }
-function stageDrag(event) {
-  if (!project||event.button!==0||event.target===canvasText?.input||range.project()||copilotPreview) return;
-  finishCanvasText();
-  pause();
-  const {shot,local} = shotAt(project,time);
-  const target = event.target.closest('.element');
-  const layer = byId(shot.layers,target?.dataset.id);
-  setSelection('layer',layer);
-  $('frame').focus({preventScroll:true});
-  if (!layer || layerLocked(shot,layer)) {render();return;}
-  event.preventDefault();
-  drawFrame();
-  const original = canvasPosition(layer,local), bounds = stage.getBoundingClientRect(), before = copy(project);
+function dragOnCanvas(event,target,{origin,contain=false,preview,commit,cancel}) {
+  const bounds = stage.getBoundingClientRect();
   const item = target.getBoundingClientRect();
   if(!bounds.width||!bounds.height)return;
   const points = (start,size) => [start,start+size/2,start+size];
@@ -1119,10 +1238,14 @@ function stageDrag(event) {
     x:points(item.left-bounds.left,item.width),y:points(item.top-bounds.top,item.height),
   };
   const marks = {x:points(0,bounds.width),y:points(0,bounds.height)};
-  for(const element of stage.querySelectorAll('.element:not([hidden])')){
-    if(element===target)continue;
+  const floor=stage.querySelector('.episode-progress')?.getBoundingClientRect().top??bounds.bottom;
+  const limits={x:bounds.width,y:floor-bounds.top};
+  const start=origin??{x:anchors.x[1]*1920/bounds.width,y:anchors.y[1]*1080/bounds.height};
+  if(contain)marks.y.push(limits.y);
+  for(const element of stage.querySelectorAll('.element:not([hidden]),.subtitle')){
+    if(element===target||element.style.opacity==='0')continue;
     const box=element.getBoundingClientRect();
-    if(box.right<=bounds.left||box.left>=bounds.right||box.bottom<=bounds.top||box.top>=bounds.bottom)continue;
+    if(!box.width||!box.height||box.right<=bounds.left||box.left>=bounds.right||box.bottom<=bounds.top||box.top>=bounds.bottom)continue;
     marks.x.push(...points(box.left-bounds.left,box.width));
     marks.y.push(...points(box.top-bounds.top,box.height));
   }
@@ -1139,24 +1262,164 @@ function stageDrag(event) {
       guide.setAttribute('aria-hidden','true');
       guides[axis]=guide;stage.append(guide);
     }
-    guides[axis].style[axis==='x'?'left':'top']=match.mark+'px';
+    const extent=axis==='x'?bounds.width:bounds.height;
+    guides[axis].style[axis==='x'?'left':'top']=clamp(match.mark,0,extent-1)+'px';
   };
   const clearGuides=()=>{showGuide('x',null);showGuide('y',null);};
-  let moved = false;
-  const move = (dx,dy,pointer) => {
-    if (!moved && Math.abs(dx)+Math.abs(dy)<2) return;
-    moved = true;
-    const snapping=snapEnabled&&!pointer.altKey;
-    const xMatch=snapping&&nearestSnap(anchors.x,marks.x,dx,7);
-    const yMatch=snapping&&nearestSnap(anchors.y,marks.y,dy,7);
-    showGuide('x',xMatch);showGuide('y',yMatch);
-    setCanvasPosition(layer,local,original.x+(dx+(xMatch?.distance||0))*1920/bounds.width,
-      original.y+(dy+(yMatch?.distance||0))*1080/bounds.height);
-    drawFrame();
+  const shift=(axis,delta,snapping)=>{
+    const points=anchors[axis];
+    const low=contain?-points[0]:-Infinity;
+    const high=contain?Math.max(low,limits[axis]-points[2]):Infinity;
+    delta=clamp(delta,low,high);
+    let match=null;
+    if(snapping){
+      // Give a centred caption priority over nearby edges in dense slides.
+      if(contain)match=nearestSnap([points[1]],[marks[axis][1]],delta,7);
+      match||=nearestSnap(points,marks[axis],delta,7);
+      if(match&&(match.mark-match.anchor<low||match.mark-match.anchor>high))match=null;
+    }
+    showGuide(axis,match);
+    return match?match.mark-match.anchor:delta;
   };
-  beginDrag({...event,currentTarget:target,pointerId:event.pointerId,clientX:event.clientX,clientY:event.clientY},
-    move,(x,y,pointer) => {move(x,y,pointer);clearGuides();remember(before);render();},
-    () => {clearGuides();project=before;render();});
+  let next;
+  const move = (dx,dy,pointer) => {
+    if (!next && Math.abs(dx)+Math.abs(dy)<2) return;
+    const snapping=snapEnabled&&!pointer.altKey;
+    next={x:round(start.x+shift('x',dx,snapping)*1920/bounds.width),
+      y:round(start.y+shift('y',dy,snapping)*1080/bounds.height)};
+    preview(next);
+  };
+  beginDrag({currentTarget:target,pointerId:event.pointerId,clientX:event.clientX,clientY:event.clientY},
+    move,(x,y,pointer) => {move(x,y,pointer);clearGuides();commit(next);},
+    () => {clearGuides();cancel();});
+}
+function clearArea(){
+  areaPicker?.remove();
+  areaPicker=boxedScope=undefined;
+  $('pick-area').setAttribute('aria-pressed','false');
+  $('pick-area').textContent='框选画面';
+}
+
+function showPickedBox(picker,scope){
+  boxedScope=scope;
+  picker.classList.add('done');
+  $('pick-area').textContent='清除框选';
+  $('pick-area').setAttribute('aria-pressed','true');
+}
+
+function areaSelection(rect, shot, offset, pixelsOnly) {
+  const bounds=stage.getBoundingClientRect();
+  const hits=[];
+  if(!pixelsOnly)for(const el of stage.querySelectorAll('.element:not([hidden]),.subtitle')){
+    const b=el.getBoundingClientRect();
+    const x=b.left-bounds.left,y=b.top-bounds.top;
+    const w=Math.max(0,Math.min(x+b.width,rect.x+rect.w)-Math.max(x,rect.x));
+    const h=Math.max(0,Math.min(y+b.height,rect.y+rect.h)-Math.max(y,rect.y));
+    if(w*h>0 && w*h>=.85*b.width*b.height)hits.push(el);
+  }
+  const limits=range.selection();
+  let start=offset,end=round(offset+shot.duration),tracks,names,area;
+  if(hits.length===1 && hits[0].classList.contains('subtitle')){
+    const cue=captionAt(project,time);
+    start=cue.start;end=cue.end;tracks=['captions'];names=['字幕 · '+cue.text.slice(0,24)];
+  }else if(hits.length){
+    const layers=hits.map(el=>byId(shot.layers,el.dataset.id)).filter(Boolean);
+    if(layers.some(layer=>layerLocked(shot,layer)))throw Error('框内含锁定图层，请先解锁或缩小选区');
+    start=round(offset+Math.min(...layers.map(l=>l.start)));
+    end=round(offset+Math.max(...layers.map(l=>l.end)));
+    tracks=layers.map(layer=>'layer:'+layer.id);
+    names=layers.map(layer=>layer.name);
+  }else{
+    if(shot.locked)throw Error('当前镜头已锁定，请先解锁');
+    const x=Math.round(rect.x/bounds.width*1920),y=Math.round(rect.y/bounds.height*1080);
+    area={shot:shot.id,x,y,w:Math.round((rect.x+rect.w)/bounds.width*1920)-x,
+      h:Math.round((rect.y+rect.h)/bounds.height*1080)-y};
+    tracks=['main'];names=['画面局部'];
+  }
+  if(limits){
+    start=Math.max(limits.start,start);end=Math.min(limits.end,end);
+    if(start>=end || !tracks.every(key=>limits.tracks.includes(key)))
+      throw Error('框选范围不在已选时间和轨道内，请调整或关闭时间选区');
+  }
+  return {start,end,tracks,names,area,canvas:'box'};
+}
+
+function toggleArea(){
+  if(areaPicker){clearArea();publishTimelineSelection();return;}
+  if(!project||!canEditTimeline()||range.project()||copilotPreview)return;
+  finishCanvasText();pause();setSelection();render();publishTimelineSelection();
+  const {shot,offset,gap}=shotAt(project,time);
+  if(gap)return;
+  const picker=areaPicker=node('div',undefined,'area-picker');
+  picker.dataset.shot=shot.id;
+  stage.append(picker);
+  $('pick-area').textContent='取消框选';
+  $('pick-area').setAttribute('aria-pressed','true');
+  notify('拖框选中组件，按住 Shift 拖框只调整框内颜色');
+  picker.onpointerdown=event=>{
+    if(event.button!==0||!event.isPrimary)return;
+    event.preventDefault();event.stopPropagation();
+    const b=picker.getBoundingClientRect(),originX=event.clientX-b.left,originY=event.clientY-b.top;
+    const outline=node('div',undefined,'area-outline');
+    picker.replaceChildren(outline);
+    function update(dx,dy){
+      const x=clamp(originX+dx,0,b.width),y=clamp(originY+dy,0,b.height);
+      const rect={x:Math.min(originX,x),y:Math.min(originY,y),w:Math.abs(x-originX),h:Math.abs(y-originY)};
+      Object.assign(outline.style,{left:rect.x/b.width*100+'%',top:rect.y/b.height*100+'%',
+        width:rect.w/b.width*100+'%',height:rect.h/b.height*100+'%'});
+      return rect;
+    }
+    beginDrag(event,update,(dx,dy,up)=>{
+      if(picker!==areaPicker)return;
+      const rect=update(dx,dy);
+      if(rect.w<4||rect.h<4){outline.remove();notify('请按住鼠标拖出一个选区');return;}
+      try{
+        showPickedBox(picker,areaSelection(rect,shot,offset,event.shiftKey||up.shiftKey));
+        openCopilot(boxedScope).catch(showActionError);
+      }catch(error){outline.remove();showActionError(error);}
+    },()=>outline.remove());
+  };
+}
+
+function stageDrag(event) {
+  if (!project||event.button!==0||!event.isPrimary||event.target===canvasText?.input||range.project()||copilotPreview) return;
+  finishCanvasText();
+  pause();
+  $('frame').focus({preventScroll:true});
+  const subtitle=event.target.closest('.subtitle');
+  const cue=subtitle&&captionAt(project,time);
+  if(cue){
+    event.preventDefault();
+    setSelection('caption',cue);
+    drawFrame();
+    publishTimelineSelection();
+    if(!canEditTimeline()){render();return;}
+    dragOnCanvas(event,subtitle,{
+      contain:true,
+      preview:pos=>placeCaption(subtitle,pos),
+      commit:pos=>{
+        if(pos&&project.captions.includes(cue)&&canEditTimeline())setCaptionTrackPosition(pos);
+        else render();
+      },
+      cancel:render,
+    });
+    return;
+  }
+  const {shot,local} = shotAt(project,time);
+  const target = event.target.closest('.element');
+  const layer = byId(shot.layers,target?.dataset.id);
+  setSelection('layer',layer);
+  publishTimelineSelection();
+  if (!layer || layerLocked(shot,layer)) {render();return;}
+  event.preventDefault();
+  drawFrame();
+  const before=copy(project);
+  dragOnCanvas(event,target,{
+    origin:canvasPosition(layer,local),
+    preview:pos=>{setCanvasPosition(layer,local,pos.x,pos.y);drawFrame();},
+    commit:()=>{remember(before);render();},
+    cancel:()=>{project=before;render();},
+  });
 }
 async function stageDoubleClick(event) {
   if(!project||range.project()||copilotPreview||event.target===canvasText?.input)return;
@@ -1208,6 +1471,20 @@ function dragOnTimeline(event, move, finish, cancel, {scrollAtEdge = true} = {})
 function setTimingFeedback(message='') {
   const status=$('timing-feedback');
   status.textContent=message;status.hidden=!message;
+  if(!message)$('timeline-content').querySelector('.timeline-align-guide')?.remove();
+}
+function timelineGuide(mark,start,end) {
+  const root=$('timeline-content');
+  let guide=root.querySelector('.timeline-align-guide');
+  if(mark==null||!timelineDragging||(round(start)!==round(mark)&&round(end)!==round(mark))){
+    guide?.remove();return;
+  }
+  if(!guide){
+    guide=node('span',undefined,'timeline-align-guide');
+    guide.setAttribute('aria-hidden','true');
+    root.append(guide);
+  }
+  guide.style.left=rowWidth+mark*px()+'px';
 }
 function snapShift(clip, start, end, diff, edge, event) {
   const marks=playing?[]:[time];
@@ -1216,7 +1493,7 @@ function snapShift(clip, start, end, diff, edge, event) {
   for(const item of [...project.audio,...project.captions])if(item!==clip)marks.push(item.start,item.end);
   const anchors=edge==='start'?[start]:edge==='end'?[end]:[start,end];
   const best=snapEnabled&&!event.altKey&&nearestSnap(anchors,marks,diff,7/px());
-  return best?round(best.mark-best.anchor):round(frameTime(anchors[0]+diff)-anchors[0]);
+  return {shift:best?round(best.mark-best.anchor):round(frameTime(anchors[0]+diff)-anchors[0]),mark:best?.mark};
 }
 function cueTiming(cue,start,end,shift=0){
   const result={...cue,start:round(start),end:round(end)};
@@ -1293,7 +1570,7 @@ function clipDrag(box, clip, labelOffset, max, choose, kind = 'layer') {
     const move = (x,event) => {
       if (!moved && Math.abs(x)<3) return;
       moved = true;
-      const diff = snapShift(clip,labelOffset+start,labelOffset+end,x/px(),edge,event);
+      const {shift:diff,mark}=snapShift(clip,labelOffset+start,labelOffset+end,x/px(),edge,event);
       blocked='';
       try{
         if(isAudio||isCaption){
@@ -1312,6 +1589,7 @@ function clipDrag(box, clip, labelOffset, max, choose, kind = 'layer') {
           : original.keys.map(key => ({...key,t:round(key.t+clip.start-start)}));
       }
       box.classList.toggle('blocked',Boolean(blocked));
+      timelineGuide(blocked?null:mark,labelOffset+clip.start,labelOffset+clip.end);
       box.style.left = (labelOffset+clip.start)*px()+'px';
       box.style.width = (clip.end-clip.start)*px()+'px';
       const delta=edge?clip[edge]-original[edge]:clip.start-start;
@@ -1334,6 +1612,8 @@ function clipDrag(box, clip, labelOffset, max, choose, kind = 'layer') {
   box.onclick = event => {if(event.detail===0){choose();render();}};
 }
 function setSelection(kind,item) {
+  if(areaPicker)clearArea();
+  if (colorPreview && item !== colorPreview.owner) colorPreview=null;
   timelineSelection = item && kind !== 'layer' ? {kind,item} : undefined;
   selected = kind === 'layer' ? item?.id || '' : '';
   activeAudio = kind === 'audio' ? item?.id || '' : '';
@@ -1344,7 +1624,7 @@ function selectTimeline(kind,item,sync = true) {
   if(sync)publishTimelineSelection();
 }
 function clearSelection() {
-  if (!(selected||activeAudio||timelineSelection)) return false;
+  if (!(selected||activeAudio||timelineSelection||areaPicker)) return false;
   setSelection();
   return true;
 }
@@ -1362,7 +1642,24 @@ function timingScope() {
   }
   return null;
 }
-function publishTimelineSelection() {sendSelection(range.selection()||timingScope());}
+function canvasSelection(){
+  if(!project)return null;
+  const {shot,offset,gap}=shotAt(project,time);
+  if(gap)return null;
+  const layer=byId(shot.layers,selected);
+  if(layer)return {start:round(offset+layer.start),end:round(offset+layer.end),tracks:['layer:'+layer.id],
+    names:[layer.name],canvas:'layer'};
+  const group=timelineSelection?.kind==='group'&&timelineSelection.item;
+  if(group&&shot.groups.includes(group)){
+    const ids=new Set([group.id]);
+    for(const item of shot.groups)if(ids.has(item.parent))ids.add(item.id);
+    const tracks=shot.layers.filter(layer=>ids.has(layer.group)).map(layer=>'layer:'+layer.id);
+    return {start:offset,end:round(offset+shot.duration),tracks:['group:'+group.id,...tracks],names:[group.name],canvas:'group'};
+  }
+  return null;
+}
+function editorScope(){return boxedScope||range.selection()||canvasSelection()||timingScope();}
+function publishTimelineSelection() {sendSelection(editorScope());}
 function restoreTimingSelection(scope){
   const clip=scope?.clip;
   if(clip?.kind==='caption'){
@@ -1391,8 +1688,9 @@ function shotDrag(box,shot,start) {
     const end=round(start+shot.duration), latest=round(timelineLimits(project).seconds-shot.duration);
     const move=(x,next)=>{
       if(Math.abs(x)<3&&at===start)return;
-      const shift=snapShift(shot,start,end,x/px(),'',next);
+      const {shift,mark}=snapShift(shot,start,end,x/px(),'',next);
       at=round(clamp(start+shift,0,latest));
+      timelineGuide(mark,at,at+shot.duration);
       box.classList.add('dragging');
       box.style.left=at*px()+'px';
       setTimingFeedback(`${frameLabel(at)} – ${frameLabel(at+shot.duration)}`);
@@ -1541,6 +1839,36 @@ function field(label,value,apply,{type='text',options,min,max,step=.01,limit,aut
 function pair(...fields) {const div=node('div',undefined,'pair');div.append(...fields);return div;}
 function buttons(...group) {const div=node('div',undefined,'row-actions');div.append(...group);return div;}
 function numeric(label,value,apply,min,max,step=.01) {return field(label,value,apply,{type:'number',min,max,step});}
+function saveColor() {
+  const next=colorPreview;
+  if(next && next.project===project) edit(()=>{next.target[next.key]=next.value;},true);
+  return save();
+}
+function colorField(label, owner, target, key) {
+  const wrap=node('div',undefined,'field');
+  const caption=node('label');
+  const input=node('input');
+  input.type='color';
+  input.disabled=!canEditTimeline();
+  input.value=colorPreview?.target===target ? colorPreview.value : target[key];
+  caption.append(node('span',label),input);
+  const controls=buttons(action('取消',()=>{
+    colorPreview=null;
+    input.value=target[key];
+    controls.hidden=true;
+    drawFrame();
+    input.focus({preventScroll:true});
+  }),action('保存颜色',saveColor));
+  controls.hidden=colorPreview?.target!==target;
+  input.oninput=input.onchange=()=>{
+    colorPreview=input.value.toLowerCase()===target[key].toLowerCase() ? null :
+      {project,owner,target,key,value:input.value};
+    controls.hidden=!colorPreview;
+    drawFrame();
+  };
+  wrap.append(caption,controls);
+  return wrap;
+}
 function nudgeTiming(amount){
   const {kind,item}=timelineSelection||{};
   if(kind==='shot'){
@@ -1585,6 +1913,94 @@ function timingFields(kind,item){
     pair(field('起点（秒）',item.start,value=>change('start',value),{type:'number',min:0,max:total,step:.001,automatic:true}),
       field('终点（秒）',item.end,value=>change('end',value),{type:'number',min:0,max:total,step:.001,automatic:true}))];
 }
+function setCaptionTrackPosition(position){
+  edit(()=>{
+    // One history entry, including any per-cue placements from older projects.
+    for(const cue of project.captions)delete cue.position;
+    if(position)project.caption_position=position;
+    else delete project.caption_position;
+  },true);
+}
+function captionPlacement(cue){
+  const panel=node('div',undefined,'caption-placement');
+  panel.append(node('strong','画面位置 · 整轨字幕'),
+    node('p','拖动任意一句，整轨跟随，时间不变。按住 Alt 暂停吸附。'));
+  const controls=buttons();
+  if(cue&&captionAt(project,time)!==cue)controls.append(action('定位此句',()=>{
+    seek(cue.start);revealTimeline(cue.start,true);
+    $('frame').focus({preventScroll:true});
+  }));
+  if(canEditTimeline()&&(project.caption_position||project.captions.some(item=>item.position))){
+    controls.append(action('恢复整轨默认位置',()=>setCaptionTrackPosition()));
+  }
+  if(controls.childElementCount)panel.append(controls);
+  return panel;
+}
+function characterPanel(shot, target, flip) {
+  const panel=node('div'), controls=node('details',undefined,'subgroup');
+  const {group,parts}=target;
+  const local=shotAt(project,time).local;
+  const low=Math.min(...parts.map(p=>p.start)), high=Math.max(...parts.map(p=>p.end));
+  const clip=group.rig.clips.find(c=>c.start<=local&&local<c.end);
+  const start=clamp(clip?.start??local,low,Math.max(low,high-.08));
+  function number(value) {
+    const input=node('input');
+    Object.assign(input,{type:'number',min:low,max:high,step:.001,value:round(value)});
+    return input;
+  }
+  function control(name,input) {
+    const label=node('label',undefined,'field');
+    label.append(node('span',name),input);
+    return label;
+  }
+  const from=number(start),to=number(clip?.end??Math.min(high,start+1.2));
+  const gesture=selectOptions(Object.entries(characterControls.actions),clip?.action??'wave');
+  const face=selectOptions(Object.entries(characterControls.faces),clip?.face??'smile');
+  const update=async (fields,button)=>{
+    const original=JSON.stringify(shot);
+    button.disabled=true;
+    try {
+      const patch=await api('character-action',{folder,shot,group:group.id,...fields});
+      if(!project.scenes.includes(shot)||JSON.stringify(shot)!==original)throw Error('镜头已变化，请重新选中角色');
+      edit(()=>{
+        for(const part of patch.parts)byId(shot.layers,part.id).keys=part.keys;
+        group.rig=patch.rig;
+      });
+    } finally {button.disabled=false;}
+  };
+  const apply=action('应用到这段',async()=>{
+    const start=from.valueAsNumber,end=to.valueAsNumber;
+    if(!from.checkValidity()||!to.checkValidity()||!(end-start>=.0799))throw Error('请选择至少 0.08 秒的角色出镜时间');
+    await update({action:gesture.value,face:face.value,start,end},apply);
+  });
+  apply.disabled=flip.disabled||!canEditTimeline()||high-low<.08;
+  controls.append(node('summary','角色动作 · '+group.rig.role),
+    pair(control('动作',gesture),control('表情',face)),
+    pair(control('镜内起点（秒）',from),control('终点（秒）',to)),
+    node('p','替换选段内的动作和手部接触点，保留道具轨道。可撤销，满意后保存。'),apply);
+  if(group.rig.look?.form==='cutout'&&group.rig.look?.mesh&&parts.some(part=>part.rig_skin)){
+    const rebind=action('重新绑定骨骼',()=>update({rebind:true},rebind));
+    rebind.disabled=flip.disabled||!canEditTimeline();
+    rebind.title='按角色原画校准关节，重算已编排的动作';
+    controls.append(rebind);
+  }
+  panel.append(flip,controls);
+  return panel;
+}
+function flipControl(shot,layer,group) {
+  const target=mirrorTarget(shot,layer,group);
+  if(!target.parts.length)return null;
+  const button=action(target.actor?'水平翻转角色':target.group?'水平翻转图形和图片':'水平翻转',()=>{
+    edit(()=>{
+      if(!mirrorHorizontally(target.parts,target.group?.rig))notify('翻转后有部件超出画布范围，请先调整位置。');
+    });
+  });
+  button.disabled=Boolean(shot.locked||target.parts.some(item=>layerLocked(shot,item)));
+  button.title=button.disabled?'请先解锁角色及其图层':'左右镜像整个片段，保留动作时间和文字方向';
+  button.setAttribute('aria-pressed',String(target.parts.every(item=>item.flip_x)));
+  if(characterControls && target.group?.rig?.type==='rigged-character')return characterPanel(shot,target,button);
+  return button;
+}
 function drawInspector() {
   const root = $('inspector'), frame = shotAt(project,time);
   const chosen = timelineSelection?.kind==='shot' && project.scenes.includes(timelineSelection.item)
@@ -1594,13 +2010,14 @@ function drawInspector() {
   const layer = byId(shot.layers,selected), audio = byId(project.audio,activeAudio);
   root.replaceChildren();
   if(timelineSelection?.kind==='captions'){
-    root.append(node('h2','整轨字幕'),timingNudges(),
+    root.append(node('h2','整轨字幕'),captionPlacement(),timingNudges(),
       action('用 AI 调整整轨字幕',()=>openCopilot(timingScope())));
     return;
   }
   if(timelineSelection?.kind==='caption'&&project.captions.includes(timelineSelection.item)){
     const cue=timelineSelection.item;
     root.append(node('h2',`字幕 ${project.captions.indexOf(cue)+1}`),
+      captionPlacement(cue),
       field('字幕文字',cue.text,value=>{
         const text=value.trim();if(!text)throw Error('字幕文字不能为空');
         if(text!==cue.text){cue.text=text;delete cue.words;}
@@ -1625,15 +2042,17 @@ function drawInspector() {
     return;
   }
   if (!layer) {
+    if(timelineSelection?.kind==='group'&&shot.groups?.includes(timelineSelection.item)){
+      const group=timelineSelection.item,flip=flipControl(shot,null,group);
+      if(flip)root.append(node('h2',group.name),flip);
+    }
+    const {target,key}=shotBackground(project,shot,chosen&&chosen!==frame.shot?0:local);
     root.append(field('项目名称',project.name,v=>{project.name=v || '未命名短片';},{limit:100}),
       node('div',chosen?'所选镜头':'当前镜头','form-title subgroup'),
       field('镜头名称',shot.name,v=>{shot.name=v || '镜头';},{limit:100}),
       pair(numeric('时长（秒）',shot.duration,v=>resizeShot(shot,v,offset),.1,
         Math.min(300,timelineLimits(project).seconds-(project.canvas_duration!=null?offset:duration(project)-shot.duration))),
-        project.background ? action('调整统一背景',sharedBackground) : field('镜头底色',shot.background?.color||shot.bg,v=>{
-          if (shot.background) shot.background.color=v;
-          else shot.bg=v;
-        },{type:'color'})));
+        project.background ? action('调整统一背景',sharedBackground) : colorField('镜头底色',shot,target,key)));
     const videoSource = byId(assets,shot.asset);
     if (videoSource) {
       root.append(numeric('视频入点（秒）',shot.offset||0,v=>{shot.offset=v;},0,Math.max(0,videoSource.seconds-shot.duration)),
@@ -1651,7 +2070,7 @@ function drawInspector() {
     const remove = action('删除镜头',()=>removeShot(shot),'small danger');remove.disabled=project.scenes.length===1;
     root.append(remove);
     if (project.captions.length) root.append(node('div','字幕','form-title subgroup'),
-      project.captions_locked ? node('p','已校准 · 点选字幕片段可调时和改字') :
+      project.captions_locked ? node('p','已校准 · 拖动画面中的字幕可移动整轨，点选字幕片段可调时和改字') :
         action('清除字幕',()=>edit(()=>{project.captions=[];}),'small danger'));
     return;
   }
@@ -1659,7 +2078,9 @@ function drawInspector() {
   const info = {text:'文字',shape:'图形',image:'图片'}[layer.type];
   if (layerLocked(shot,layer)) {root.append(node('h2',layer.name),node('p','此图层已锁定'));return;}
   root.append(field('图层名称 · ' + info,layer.name,v=>{layer.name=v || info;},{limit:100}));
-  root.append(action('用 AI 修改此图层',()=>range.use(offset+layer.start,offset+layer.end,['layer:'+layer.id])));
+  const flip=flipControl(shot,layer);
+  if(flip)root.append(flip);
+  root.append(action('用 AI 修改此图层',()=>openCopilot(editorScope())));
   root.append(field('图层组',layer.group || '',v=>{layer.group=v;},{
     options:[['','独立图层'],...(shot.groups || []).filter(group=>!group.locked).map(group=>[group.id,group.name])]}),
     action(layer.hidden?'显示元素':'隐藏元素',()=>edit(()=>{layer.hidden=!layer.hidden;})));
@@ -1681,8 +2102,9 @@ function drawInspector() {
     field('图片适配',layer.fit||'contain',v=>{layer.fit=v;},{options:[['contain','显示整图'],['cover','填满画框']]}),
     numeric('图片垂直焦点（%）',layer.focus_y??50,v=>{layer.focus_y=v;},0,100,1));
   const geometry=overrideAt(layer,local,'shape')||layer, shape=geometry.shape||'rect';
+  if(layer.code_art)root.append(numeric('动效速度（倍）',layer.art_speed??1,v=>{layer.art_speed=v;},.25,3,.05));
   if(layer.type==='shape'){
-    root.append(field('形状',shape,v=>{
+    if(!layer.code_art)root.append(field('形状',shape,v=>{
       geometry.shape=v;
       if(geometry===layer&&layer.motion==='trace'&&!pathShapes.has(v))layer.motion='reveal';
     },{options:shapes.map(([key,name])=>[key,name])}));
@@ -1690,11 +2112,15 @@ function drawInspector() {
       const stroke=overrideAt(layer,local,'stroke_width')||layer;
       root.append(numeric('线宽（%）',stroke.stroke_width??7,v=>{stroke.stroke_width=v;},1,24,1));
     }
-    if(shape==='arc'){
+    if(shape==='line'||shape==='route'){
+      const tilt=overrideAt(layer,local,'line_tilt')||layer;
+      root.append(numeric('倾斜度（%）',tilt.line_tilt??0,v=>{tilt.line_tilt=v;},-100,100,1));
+    }
+    if(shape==='arc'||shape==='gauge'){
       const start=overrideAt(layer,local,'arc_start')||layer;
       const sweep=overrideAt(layer,local,'arc_sweep')||layer;
       root.append(pair(numeric('起始角度',start.arc_start??-90,v=>{start.arc_start=v;},-360,360,1),
-        numeric('扫过角度',sweep.arc_sweep??245,v=>{sweep.arc_sweep=v;},10,355,1)));
+        numeric('扫过角度',sweep.arc_sweep??245,v=>{sweep.arc_sweep=v;},0,360,1)));
     }
   }
   const width=overrideAt(layer,local,'w')||layer,height=overrideAt(layer,local,'h')||layer;
@@ -1703,14 +2129,23 @@ function drawInspector() {
       numeric('Y',round(xy.y),v=>setCanvasPosition(layer,local,xy.x,v),-1080,2160,1)),
     pair(numeric('宽',width.w,v=>{width.w=v;},layer.type==='shape'?1:4,3840,1),
       numeric('高',height.h,v=>{height.h=v;},layer.type==='shape'?1:4,2160,1)));
-  if (layer.type !== 'image') root.append(pair(field('颜色',layer.color,v=>{layer.color=v;},{type:'color'}),
+  if (layer.type !== 'image') root.append(pair(colorField('颜色',layer,overrideAt(layer,local,'color')||layer,'color'),
     ...(layer.type==='shape'&&shape==='rect' ? [numeric('圆角',layer.radius,v=>{layer.radius=v;},0,1080,1)] : [])));
+  const currentKey=layer.keys.find(key=>Math.abs(key.t-local)<.017);
+  const rotation=animated(layer,'rotation',local,0);
   root.append(node('div','动画','form-title subgroup'),
     pair(numeric('透明度',layer.opacity??1,v=>{layer.opacity=v;},0,1),
       numeric('缩放比例',layer.scale??1,v=>{layer.scale=v;},.05,8)),
+    numeric('旋转（度）',round(rotation),v=>{
+      if(layer.keys.length){
+        const key=currentKey||writeKey(layer,local,xy.x,xy.y);
+        key.rotation=v;
+      }else layer.rotation=v;
+    },-360,360,1),
     field('入场动效',layer.motion,v=>{layer.motion=v;},{options:[
-      ...motionOptions,...(pathShapes.has(shape)||layer.motion==='trace'?[['trace','路径描边']]:[])]}),
-    ...(['slide','reveal'].includes(layer.motion)||['line','arrow'].includes(shape)?[field('动效方向',layer.motion_direction||'right',v=>{layer.motion_direction=v;},{
+      ...motionOptions,...(layer.type==='text'||layer.motion==='count'?[['count','数字递增']]:[]),
+      ...(pathShapes.has(shape)||layer.motion==='trace'?[['trace','路径描边']]:[])]}),
+    ...(['slide','reveal','center-wipe'].includes(layer.motion)||['line','arrow','route'].includes(shape)?[field('动效方向',layer.motion_direction||'right',v=>{layer.motion_direction=v;},{
       options:[['right','向右'],['left','向左'],['up','向上'],['down','向下']]})]:[]),
     ...(layer.motion!=='none'?[field('速度曲线',layer.motion_ease||'out',v=>{layer.motion_ease=v;},{
       options:[['out','缓出'],['smooth','缓入缓出']]}),
@@ -1719,12 +2154,16 @@ function drawInspector() {
       layer.keys=layer.keys.filter(key=>key.t>=v);},0,layer.end-.02),
       numeric('出点（秒）',layer.end,v=>{layer.end=v;layer.keys=layer.keys.filter(key=>key.t<v);},layer.start+.02,shot.duration)),
     buttons(action('◇ 当前关键帧',()=>edit(()=>{
-      writeKey(layer,local,xy.x,xy.y);
-      const key=layer.keys.find(item=>Math.abs(item.t-local)<.012);
-      if (key) {key.opacity=layer.opacity??1;key.scale=layer.scale??1;}
+      const opacity=animated(layer,'opacity',local,1), scale=animated(layer,'scale',local,1);
+      const hasRotation=layer.rotation!=null||layer.keys.some(item=>item.rotation!=null);
+      const key=currentKey||writeKey(layer,local,xy.x,xy.y);
+      key.opacity=round(opacity);key.scale=round(scale);
+      if(hasRotation)key.rotation=round(rotation);
     })),
       action('删除当前帧',()=>edit(()=>{layer.keys=layer.keys.filter(key=>Math.abs(key.t-local)>.017);}))),
-    node('div',layer.keys.length + ' 个位置关键帧','muted subgroup'),
+    ...(currentKey&&currentKey!==layer.keys[0]?[field('到达此关键帧',currentKey.easing||'linear',v=>{currentKey.easing=v;},{
+      options:[['linear','匀速'],['smooth','缓入缓出'],['in','缓入'],['out','缓出']]})]:[]),
+    node('div',layer.keys.length + ' 个关键帧','muted subgroup'),
     buttons(action('上移图层',()=>stepLayer(shot,layer,1)),action('下移图层',()=>stepLayer(shot,layer,-1)),
       action('删除元素',()=>removeLayer(shot,layer),'small danger')));
 }
@@ -1842,7 +2281,7 @@ async function exportVideo() {
     if (status.error) $('dialog-body').prepend(node('p',status.error));
     $('dialog-ok').textContent = '关闭';
     dialog.showModal();
-  } finally {button.disabled = false;button.textContent = '↑ 导出视频';}
+  } finally {button.disabled = false;button.replaceChildren(controlIcon('download'),'导出视频');}
 }
 async function generateSpeech() {
   $('tts').disabled=true;
@@ -1856,12 +2295,16 @@ function listen(button,handler) {
   $(button).onclick = () => Promise.resolve().then(handler).catch(showActionError);
 }
 function setCopilot(open) {
-  $('copilot').hidden = !open;
-  $('copilot-toggle').setAttribute('aria-pressed', String(open));
-  $('copilot-toggle').textContent = open ? '收起对话' : '对话副驾驶';
-  document.querySelector('.workspace').classList.toggle('copilot-open', open);
+  const copilot=$('copilot');
+  copilot.hidden=!open;
+  $('properties-panel').hidden=open;
+  copilot.closest('.inspector').dataset.tab=open?'copilot':'properties';
+  for(const [id,selected] of [['properties-tab',!open],['copilot-toggle',open]]){
+    const tab=$(id);
+    tab.setAttribute('aria-selected',String(selected));
+    tab.tabIndex=selected?0:-1;
+  }
   if (!open && copilotPreview) {pause();copilotPreview=null;if (project) render();}
-  if (project && stage) resizeFrame();
 }
 function sendSelection(scope, prompt = '') {
   if ($('copilot').hidden || !projectId) return;
@@ -1870,8 +2313,10 @@ function sendSelection(scope, prompt = '') {
 }
 async function openCopilot(scope, prompt = '') {
   if (!projectId) return;
-  await save();
+  const video=projectId;
   setCopilot(true);
+  await save();
+  if(video!==projectId||$('copilot').hidden)return;
   sendSelection(scope, prompt);
   const frame = $('copilot-frame');
   if (frame.dataset.video !== projectId) {
@@ -1880,7 +2325,28 @@ async function openCopilot(scope, prompt = '') {
     frame.src = studioPath('/?'+new URLSearchParams({video:projectId,embed:'editor'}));
   }
 }
-async function syncChatProject(selection) {
+function restoreVisualSelection(scope){
+  if(!scope?.tracks?.length||range.selection())return;
+  const {shot,gap}=shotAt(project,time);
+  if(gap)return;
+  const {area,tracks}=scope;
+  if(area&&area.shot===shot.id){
+    setSelection();
+    const picker=areaPicker=node('div',undefined,'area-picker');
+    picker.dataset.shot=shot.id;
+    const outline=node('div',undefined,'area-outline');
+    Object.assign(outline.style,{left:area.x/19.2+'%',top:area.y/10.8+'%',width:area.w/19.2+'%',height:area.h/10.8+'%'});
+    picker.append(outline);stage.append(picker);
+    showPickedBox(picker,{...scope,canvas:'box',names:['画面局部']});
+  }else if(tracks[0].startsWith('group:')){
+    setSelection('group',byId(shot.groups,tracks[0].slice(6)));
+  }else if(tracks.length===1&&tracks[0].startsWith('layer:')){
+    if(!boxedScope?.tracks.includes(tracks[0]))setSelection('layer',byId(shot.layers,tracks[0].slice(6)));
+  }else if(tracks.length===1&&tracks[0]==='captions'&&!scope.clip){
+    setSelection('caption',captionAt(project,time));
+  }
+}
+async function syncChatProject(selection,at) {
   const key = projectId;
   await save();
   const latest = await api('state?project='+encodeURIComponent(key));
@@ -1889,10 +2355,12 @@ async function syncChatProject(selection) {
   pause();
   const before = project;
   project = latest.project;fingerprint = latest.fingerprint;
+  colorPreview=null;
   projects = latest.projects;assets = latest.assets;templates = latest.templates;
-  time = clamp(time,0,Math.max(0,duration(project)-.001));
+  time = clamp(Number.isFinite(at)?at:time,0,Math.max(0,duration(project)-.001));
   activeAudio = '';timelineSelection = undefined;
   if(selection?.clip)restoreTimingSelection(selection);
+  else if(Number.isFinite(at))restoreVisualSelection(selection);
   remember(before,true);changed();dirty = false;
   drawProjects();drawMedia();drawTemplates();render();saveStatus('已保存');
   publishTimelineSelection();
@@ -1904,17 +2372,32 @@ window.addEventListener('message',event=>{
     copilotReady = true;
     if (sessionStorage.getItem(chatScopeKey(projectId))) frame.contentWindow.postMessage(
       {type:'studio-chat-scope',video:projectId},location.origin);
+  } else if (data.type === 'studio-chat-clear-selection') {
+    clearSelection();
+    if(range.active())$('range-close').click();
+    render();
   } else if (data.type === 'studio-chat-save' && event.ports[0]) {
     const port = event.ports[0];
-    save().then(()=>{
+    save().then(async()=>{
       if(data.video!==projectId)throw Error('编辑器已切换到另一条视频');
-      const {shot}=shotAt(project,time);
-      const track=shot.layers.some(layer=>layer.id===selected)?'layer:'+selected:'';
-      port.postMessage({ok:true,frame:{time,track}});
+      const scope=editorScope();
+      const track=scope?.canvas && (scope.canvas==='group' || scope.tracks.length===1 && scope.tracks[0].startsWith('layer:'))
+        ?scope.tracks[0]:'';
+      const at=time, version=revision;
+      if(data.crop instanceof Blob && !boxedScope && !playing && !copilotPreview && !range.project()){
+        const {shot,offset,gap}=shotAt(project,at);
+        const rect=!gap&&await locateCrop(stage,data.crop).catch(()=>null);
+        if(data.video!==projectId||version!==revision||time!==at)throw Error('画面已变化，请重新选择');
+        if(rect){
+          port.postMessage({ok:true,frame:{time,matched_crop:true},scope:areaSelection(rect,shot,offset,false)});
+          return;
+        }
+      }
+      port.postMessage({ok:true,frame:{time,track},scope});
     }).catch(error=>port.postMessage({error:error.message})).finally(()=>port.close());
   } else if (data.type === 'studio-chat-applied') {
     if (copilotPreview) seek(copilotPreview.time);
-    syncChatProject(data.selection).then(()=>{
+    syncChatProject(data.selection,data.time).then(()=>{
       const at=data.time??(data.selection?.clip?data.selection.start:undefined);
       if(data.video===projectId&&Number.isFinite(at))seek(at);
     }).catch(showActionError);
@@ -1929,8 +2412,21 @@ window.addEventListener('message',event=>{
     render();
   }
 });
-listen('copilot-toggle',()=> $('copilot').hidden ? openCopilot(range.selection()||timingScope()) : setCopilot(false));
-listen('new-project',newProject);listen('save',save);listen('export',exportVideo);
+listen('properties-tab',()=>setCopilot(false));
+listen('pick-area',toggleArea);
+listen('copilot-toggle',()=>{
+  if($('copilot').hidden)return openCopilot(editorScope());
+});
+document.querySelector('.inspector-tabs').addEventListener('keydown',event=>{
+  const tabs=['properties-tab','copilot-toggle'];
+  const index=tabs.indexOf(event.target.id);
+  if(index<0||!['ArrowLeft','ArrowRight','Home','End'].includes(event.key))return;
+  event.preventDefault();
+  const target=$(tabs[event.key==='Home'?0:event.key==='End'?1:1-index]);
+  target.focus();
+  target.click();
+});
+listen('new-project',newProject);listen('save',saveColor);listen('export',exportVideo);
 listen('studio-signout', async () => {
   await save();
   await signOutStudio();
@@ -1994,7 +2490,7 @@ $('prompt').onkeydown=event=>{if(event.key==='Escape') $('mentions').hidden=true
 $('file').onchange=async event=>{
   try {await upload([...event.target.files]);}catch(error){notify(error.message);}finally{event.target.value='';}
 };
-for (const button of document.querySelectorAll('[data-tab]')) button.onclick=()=>showTab(button.dataset.tab);
+for (const button of document.querySelectorAll('.tabs button[data-tab]')) button.onclick=()=>showTab(button.dataset.tab);
 for (const button of document.querySelectorAll('[data-kind]')) button.onclick=()=>{
   mediaKind=button.dataset.kind;
   for (const item of document.querySelectorAll('[data-kind]')) item.setAttribute('aria-pressed',String(item===button));
@@ -2015,10 +2511,13 @@ $('timeline-scroll').addEventListener('pointerdown',event=>{
 },true);
 new ResizeObserver(()=>{if(project){resizeFrame();if(!timelineDragging)drawTimeline();}}).observe($('stage-wrap'));
 document.addEventListener('keydown',event=>{
+  if(event.key==='Escape'&&areaPicker){
+    event.preventDefault();clearArea();publishTimelineSelection();return;
+  }
   if (event.ctrlKey && event.key.toLowerCase()==='s') {
     event.preventDefault();
     if(event.target.dataset?.autoSave)event.target.blur();
-    save().catch(showActionError);
+    saveColor().catch(showActionError);
     return;
   }
   const focus=event.target;
@@ -2049,7 +2548,7 @@ const range = rangeController({
   get:()=>({project,id:projectId,version:revision,folder,audioName,frameEdit:providers.frame_edit}), api, report:notify,
   apply:output=>edit(()=>{project=output;}), preview:()=>{if(stage)drawFrame();},
   chat:(scope,prompt)=>openCopilot(scope,prompt).catch(showActionError),
-  changed:scope=>sendSelection(scope||timingScope()),
+  changed:()=>{if(areaPicker)clearArea();publishTimelineSelection();},
   format:timeLabel, pixels:px, seek
 });
 $('back-chat').onclick=async event=>{

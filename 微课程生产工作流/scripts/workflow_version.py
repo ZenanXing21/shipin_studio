@@ -19,11 +19,16 @@ SCOPES = {
     "video-shotcraft": [ROOT / ".agents/skills/video-shotcraft"],
 }
 COMMON = [ROOT / "AGENTS.md", Path(__file__).resolve()]
+STYLE_PREVIEWS = ROOT / "微课程生产工作流" / "短视频工作台" / "style-previews"
+STYLE_INDEX = STYLE_PREVIEWS.parent / "code-styles.json"
 REQUIRED_ASSETS = {
     "microcourse": [
         ROOT / ".agents/skills/taoke-course-intro/assets/intro_bell_3s.wav",
         ROOT / ".agents/skills/taoke-course-intro/assets/intro_a3_plate_8s.mp4",
         ROOT / ".agents/skills/taoke-course-intro/assets/intro_a3_soft_performance_8s.wav",
+        *(STYLE_PREVIEWS / f"{style}.{extension}"
+          for style in ("mg-flat-cartoon", "mg-frosted-glass", "mg-bauhaus",
+                        "mg-editorial-data", "mg-product-demo", "mg-flow-guide", "mg-blueprint") for extension in ("mp4", "jpg")),
     ],
     "video-shotcraft": [],
 }
@@ -31,7 +36,12 @@ REQUIRED_ASSETS = {
 
 def tracked_files(scope: str) -> dict[str, str]:
     files = set(COMMON)
-    for asset in REQUIRED_ASSETS[scope]:
+    required = list(REQUIRED_ASSETS[scope])
+    if scope == "microcourse":
+        required.extend(STYLE_PREVIEWS / f"mg-code-{key}.{ext}"
+                        for key in json.loads(STYLE_INDEX.read_text(encoding="utf-8"))
+                        for ext in ("jpg", "mp4"))
+    for asset in required:
         if not asset.is_file():
             raise ValueError(f"缺少工作流资产：{asset}")
         files.add(asset)

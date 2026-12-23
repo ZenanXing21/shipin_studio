@@ -1,6 +1,7 @@
 """Generate and review chat images independently of the video production stages."""
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from io import BytesIO
 from pathlib import Path
 import re
 
@@ -8,6 +9,24 @@ import edits
 import model as m
 import providers
 import visual_assets
+
+
+def screenshot_metadata(source):
+    return {"type": "screenshot", "image_size": list(visual_assets.raster_size(source))}
+
+
+def uploaded_screenshot(filename, content, declared=""):
+    raster = Path(filename).suffix.lower() in visual_assets.SCREENSHOT_EXTENSIONS
+    if declared == "screenshot" and not raster:
+        raise ValueError("界面截图须为 PNG、JPEG 或 WebP。")
+    if not raster or not (declared == "screenshot" or visual_assets.SCREENSHOT_NAME.search(Path(filename).stem)):
+        return {}
+    try:
+        return screenshot_metadata(BytesIO(content))
+    except ValueError:
+        if declared:
+            raise
+        return {}
 
 
 CREATE = r"生成|绘制|生图|制作|创建|设计|做|画|出|来"
@@ -166,9 +185,9 @@ def review(action, source, source_id, index, on_visual):
     if not source or source.get("kind") != "image-draft" or (key := source.get("asset")) not in index:
         return reply("请在对应的图片卡片上选择是否入库。")
     item = index[key]
-    stored = item.get("reusable") is not False
+    stored = m.in_library(item)
     if action == "save-image" and not stored:
-        info = {"title": source["title"], "tags": source["tags"], "reusable": True, "source": visual_assets.GENERATED}
+        info = {"title": source["title"], "tags": source["tags"], "reusable": True, "library_approved": True}
         if source["category"] == "image-character":
             info.update(role_name=source["title"], role_id=item.get("role_id") or m.uid())
         index[key] = {**item, **info}

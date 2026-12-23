@@ -2,6 +2,7 @@
 from copy import deepcopy
 import re
 
+import mg_edit
 import model as m
 import motion_sync
 import providers
@@ -12,27 +13,51 @@ from video_import import sample_frame
 
 TIME_TOKEN = r"\d+(?::\d{1,2})?(?:\.\d+)?"
 TIME_SPAN = re.compile(rf"({TIME_TOKEN})\s*(秒)?\s*(?:到|至|[-–—~～])\s*({TIME_TOKEN})\s*(秒)?")
+CHAT_QUOTE = re.compile(r'[「『“"《]([^」』”"》]*)[」』”"》]')
 MAX_TRACKS = m.MAX_EPISODE_CHAPTERS * (30 * 120 + 60) + 3
-MOTION_TERMS = re.compile(r"MG|动效|动画|入点|入场|出现|淡入|滑入|擦入|缩放聚焦|弹入|翻牌|路径描边|出点|出场|退场", re.I)
+MOTION_TERMS = re.compile(r"MG|动效|动画|入点|入场|出现|淡入|滑入|擦入|圆形展开|中心展开|印章落下|数字递增|缩放聚焦|弹入|翻牌|路径描边|出点|出场|退场", re.I)
 MOTION_EFFECTS = {"上移淡入": "rise", "上移出现": "rise", "淡入": "fade", "滑入": "slide", "擦入": "reveal",
                   "缩放聚焦": "zoom", "缩放入场": "zoom", "弹性入场": "pop", "弹入": "pop",
-                  "翻牌展开": "flip", "翻牌入场": "flip", "路径描边": "trace", "沿路径绘制": "trace",
+                  "翻牌展开": "flip", "翻牌入场": "flip", "圆形展开": "iris", "数字递增": "count",
+                  "中心展开": "center-wipe", "斜向擦入": "diagonal-wipe", "印章落下": "stamp",
+                  "路径描边": "trace", "沿路径绘制": "trace",
                   "绘制展开": "reveal", "无动效": "none", "无动画": "none", "取消入场": "none"}
 MOTION_DIRECTIONS = {"左": "left", "右": "right", "上": "up", "下": "down"}
-SHAPE_NAMES = {"弧形箭头":"arc", "圆角胶囊":"pill", "胶囊形":"pill", "圆环":"ring", "圆形":"ellipse",
+SHAPE_NAMES = {"弧形箭头":"arc", "进度弧":"gauge", "曲线连线":"route", "四角星":"spark", "界面光标":"pointer",
+               "圆角胶囊":"pill", "胶囊形":"pill", "圆环":"ring", "圆形":"ellipse",
                "椭圆":"ellipse", "菱形":"diamond", "六边形":"hexagon", "三角形":"triangle",
                "箭头":"arrow", "线段":"line", "对勾":"check", "矩形":"rect", "方框":"rect"}
 SHAPE_TERM = "|".join(SHAPE_NAMES)
-COLOR_NAMES = {"红": "#E53935", "蓝": "#2563EB", "绿": "#28975D", "黄": "#E5B82F", "橙": "#E87724",
+COLOR_NAMES = {"深绿": "#14543B", "浅绿": "#98DDB1", "墨绿": "#134638", "翠绿": "#10B981", "草绿": "#65A30D",
+               "深蓝": "#173A72", "浅蓝": "#93C5FD", "红": "#E53935", "蓝": "#2563EB", "绿": "#28975D", "黄": "#E5B82F", "橙": "#E87724",
                "紫": "#845EC2", "白": "#FFFFFF", "黑": "#111111", "灰": "#808080", "粉": "#EC79A5"}
+COLOR_VALUE = r"(?:#[\da-fA-F]{6}(?![\da-fA-F])|(?:" + "|".join(COLOR_NAMES) + r")(?:色|(?=[，。；！？、,\s]|$)))"
+COLOR_COMMAND = re.compile(r"(?:改成|改为|换成|变成|调成|换为|设为|设置为|改|变为|变|调为|调整为|染成|涂成|填充为|颜色[是为：:])\s*("
+                           + COLOR_VALUE + r")")
 
 
 def requested_color(prompt):
-    if color := re.search(r"#[\da-fA-F]{6}\b", prompt):
+    if color := re.search(r"#[\da-fA-F]{6}(?![\da-fA-F])", prompt):
         return color[0]
-    if named := re.search(r"(?:改成|改为|换成|变成|调成|换为|设为|改)\s*([红蓝绿黄橙紫白黑灰粉])(?:色|(?=[，。；！？、,\s]|$))", prompt):
-        return COLOR_NAMES[named[1]]
+    if named := COLOR_COMMAND.search(prompt):
+        return COLOR_NAMES[named[1].removesuffix("色")]
     return ""
+
+
+def simple_color(prompt):
+    """Only a single, unambiguous instruction can bypass the general edit planner."""
+    text = re.sub(r"(?:不需要|无需|不用|不要|别)(?:再|重新|再次)?渲染(?:视频|整片)?", "", prompt.strip())
+    text = re.sub(r"[，,。]\s*(?:其他|其余|剩下的?)\w{0,5}(?:不动|不变|别改|不要改|不用改|保持原样)[。！!\s]*$", "", text)
+    if re.search(r"不要|不用|不想|取消|别把|别改|别换|别动|能否|是否|怎么|如何|[？?]|建议|为什么|如果|能不能|"
+                 r"增加|新增|添加|插入|生成|删除|改写|写成|内容改|字号|加粗|放大|缩小|透明|移动|挪|并|然后|同时|另外|[；;\n]", text):
+        return ""
+    bare = text.rstrip("。！! ")
+    if re.fullmatch(COLOR_VALUE, bare):
+        return requested_color("改成" + bare)
+    matches = list(COLOR_COMMAND.finditer(text))
+    if len(matches) != 1 or not re.fullmatch(r"[。！!，,\s]*(?:吧|就行|先预览|先看一下|看看效果)?[。！!\s]*", text[matches[0].end():]):
+        return ""
+    return requested_color(matches[0][0])
 
 
 def seconds(value):
@@ -131,34 +156,35 @@ def named_timing_scope(project, prompt):
 
 def chat_selection(project, prompt, scope):
     total = timeline.duration(project)
-    audio_request = re.search(r"音量|静音|音乐|BGM|音效|音轨|旁白|配音", prompt, re.I)
+    request = CHAT_QUOTE.sub("", prompt)
+    audio_request = re.search(r"音量|静音|音乐|BGM|音效|音轨|旁白|配音", request, re.I)
     if scope:
         start, end = scope["start"], scope["end"]
-        if (span := time_span(prompt)) and not (caption_retime(prompt) or audio_retime(prompt)):
+        if (span := time_span(request)) and not (caption_retime(request) or audio_retime(request)):
             if span[0] < start - .001 or span[1] > end + .001:
                 raise ValueError("消息中的时间超出已选范围")
             start, end = span
-        elif (position := ordinal(prompt, "镜")) is not None:
+        elif (position := ordinal(request, "镜")) is not None:
             if not 0 <= position < len(project["scenes"]):
                 raise ValueError("所指的镜头序号不存在")
             shot = project["scenes"][position]
             begins = timeline.start_of(project, shot)
             start, end = max(start, begins), min(end, round(begins + shot["duration"], 3))
-    elif (span := time_span(prompt)) and not (caption_retime(prompt) or audio_retime(prompt)):
+    elif (span := time_span(request)) and not (caption_retime(request) or audio_retime(request)):
         start, end = span
-    elif re.search(r"全片|整个视频|所有镜头|统一背景", prompt):
+    elif re.search(r"全片|整个视频|所有镜头|统一背景", request):
         start, end = 0, total
-    elif "字幕" in prompt and (position := ordinal(prompt, "句条")) is not None:
+    elif "字幕" in request and (position := ordinal(request, "句条")) is not None:
         if not 0 <= position < len(project["captions"]):
             raise ValueError("所指的字幕序号不存在")
         cue = project["captions"][position]
         start, end = cue["start"], cue["end"]
-    elif (position := ordinal(prompt, "镜")) is not None and not re.search(r"加一个镜头|新增镜头|插入镜头", prompt):
+    elif (position := ordinal(request, "镜")) is not None and not re.search(r"加一个镜头|新增镜头|插入镜头", request):
         if not 0 <= position < len(project["scenes"]):
             raise ValueError("所指的镜头序号不存在")
         start = timeline.start_of(project, project["scenes"][position])
         end = round(start + project["scenes"][position]["duration"], 3)
-    elif audio_request or "字幕" in prompt:
+    elif audio_request or "字幕" in request:
         start, end = 0, total
     else:
         named = [shot for shot in project["scenes"] if shot["name"] in prompt
@@ -173,15 +199,15 @@ def chat_selection(project, prompt, scope):
         raise ValueError("时间范围超出当前视频，请填写有效的入点和出点")
     tracks = scope.get("tracks") if scope else None
     if tracks is None:
-        if re.search(r"统一背景|全片.{0,10}背景", prompt):
+        if re.search(r"统一背景|全片.{0,10}背景", request):
             tracks = ["main"]
-        elif re.search(r"(?:添加|新增|加上|放上|加).{0,12}水印", prompt):
+        elif re.search(r"(?:添加|新增|加上|放上|加).{0,12}水印", request):
             tracks = ["mg"]
-        elif "字幕" in prompt and not re.search(r"画面|水印|音量|图层|背景|MG|动效|动画|入场", prompt, re.I):
+        elif "字幕" in request and not re.search(r"画面|水印|音量|图层|背景|MG|动效|动画|入场", request, re.I):
             tracks = ["captions"]
-        elif audio_request and not re.search(r"字幕|图层|文本框|水印|画面|镜头尺寸|MG|动效|动画|入场", prompt, re.I):
-            role = ("music" if re.search(r"音乐|BGM", prompt, re.I) else "effect" if "音效" in prompt
-                    else "voice" if re.search(r"配音|旁白", prompt) else None)
+        elif audio_request and not re.search(r"字幕|图层|文本框|水印|画面|镜头尺寸|MG|动效|动画|入场", request, re.I):
+            role = ("music" if re.search(r"音乐|BGM", request, re.I) else "effect" if "音效" in request
+                    else "voice" if re.search(r"配音|旁白", request) else None)
             tracks = ["audio:" + clip["id"] for clip in project["audio"] if not role or clip["role"] == role]
         else:
             tracks = ["main", "mg"]
@@ -373,7 +399,7 @@ def apply_operations(project, index, start, end, tracks, operations, *, reviewed
                 summary.append("新建图层组 · " + name)
                 continue
             timeline.fields_for(fields, "type text name x y w h size color group asset radius align fit opacity "
-                                "motion motion_duration motion_direction motion_ease shape stroke_width arc_start arc_sweep "
+                                "motion motion_duration motion_direction motion_ease shape stroke_width arc_start arc_sweep line_tilt "
                                 "watermark text_source")
             layer_type = fields.get("type", "text")
             if op not in ("patch", "add") or layer_type not in ("text", "shape", "image"):
@@ -397,16 +423,60 @@ def apply_operations(project, index, start, end, tracks, operations, *, reviewed
             change = m.normalize_changes([{"start": left, "end": right, "fields": fields}], shot["duration"], kind, index)[0]
             layer.setdefault("changes", []).append(change)
             summary.append(layer["name"] + " · " + "、".join({
-                "text": "文字", "color": "颜色", "bg": "背景", "x": "横向位置", "y": "纵向位置",
+                "text": "文字", "color": "颜色", "bg": "背景", "region_tint": "局部调色", "ppt_fill": "底色",
+                "media_tint": "背景素材调色",
+                "x": "横向位置", "y": "纵向位置",
                 "h": "高度", "w": "宽度", "opacity": "透明度", "scale": "缩放", "size": "字号",
                 "hidden": "可见性", "asset": "替换图片", "background": "背景图",
                 "weight": "字重", "font": "字体", "align": "对齐", "radius": "圆角", "fit": "图片适配",
                 "focus_y": "图片焦点", "dx": "横向移动", "dy": "纵向移动",
-                "shape":"形状", "stroke_width":"线宽", "arc_start":"起始角度", "arc_sweep":"扫过角度",
+                "shape":"形状", "stroke_width":"线宽", "arc_start":"起始角度", "arc_sweep":"扫过角度", "line_tilt":"倾斜度",
             }.get(key, key) for key in fields))
     if not summary:
         raise ValueError("提案未包含可应用的修改")
     return {"project": m.normalize_project(output, index), "summary": list(dict.fromkeys(summary))}
+
+
+def recolor_selection(project, index, scope, prompt, color):
+    start, end = scope["start"], scope["end"]
+    if span := time_span(prompt):
+        start, end = max(start, span[0]), min(end, span[1])
+    tracks = set(scope["tracks"])
+    reviewed = {"captions"} if tracks == {"captions"} else set()
+    windows = editable_windows(project, start, end, tracks, reviewed=reviewed)
+    if start >= end or not windows:
+        raise ValueError("选区已失效或已锁定，请重新选择可编辑的画面")
+    if area := scope.get("area"):
+        key = area["shot"]
+        if tracks != {"main"} or key not in windows or windows[key][3] != "shot":
+            raise ValueError("框选区域与镜头不一致，请重新框选")
+        offset, stop = next((lo, hi) for shot, lo, hi in m.shot_windows(project) if shot["id"] == key)
+        if start < offset or end > stop:
+            raise ValueError("框选范围已超出原镜头，请重新框选")
+        operations = [{"target": key, "fields": {"region_tint": {**m.canvas_box(area), "color": color}}}]
+    elif tracks == {"captions"}:
+        operations = [{"target": "captions", "op": "style", "fields": {"color": color}}]
+    elif tracks == {"main"}:
+        key = scope.get("clip", {}).get("id")
+        if set(windows) != {key}:
+            raise ValueError("请点选要改色的镜头背景或框选画面")
+        shot = windows[key][0]
+        media = shot.get("asset") or (project.get("background") or shot.get("background") or {}).get("asset")
+        operations = [{"target": key, "fields": {"media_tint" if media else "bg": color}}]
+    else:
+        if any(not t.startswith(("layer:", "group:")) or t.split(":", 1)[1] not in windows for t in tracks):
+            raise ValueError("选区包含不可编辑的图层，请解锁或重新选择")
+        layers = {k: row[3] for k, row in windows.items() if row[3] in ("text", "shape", "image")}
+        fill = re.search(r"底色|背景色|背景|底板|填充", prompt)
+        # Preserve labels over a recolored card unless the user asks to recolor the lettering.
+        if len(layers) > 1 and not re.search(r"全部|所有|一起|都改", prompt):
+            lettering = bool(not fill and re.search(r"文字|字色|字体|标题|文案", prompt))
+            if lettering or any(kind != "text" for kind in layers.values()):
+                layers = {k: kind for k, kind in layers.items() if (kind == "text") == lettering}
+        operations = [{"target": key, "fields": {"ppt_fill" if fill and kind == "text" else "color": color}}
+                      for key, kind in layers.items()]
+    result = apply_operations(project, index, start, end, tracks, operations, reviewed=reviewed)
+    return {**result, "selection": {**scope, "start": start, "end": end}, "provider": "local"}
 
 
 def caption_text(fields):
@@ -424,7 +494,7 @@ def entry_effect(prompt):
     fields = {}
     if effect := re.search("|".join(MOTION_EFFECTS), prompt):
         fields["motion"] = MOTION_EFFECTS[effect[0]]
-        if fields["motion"] in ("reveal","slide","trace") and (direction := re.search(r"向([左右上下])", prompt)):
+        if fields["motion"] in ("reveal","slide","trace","center-wipe") and (direction := re.search(r"向([左右上下])", prompt)):
             fields["motion_direction"] = MOTION_DIRECTIONS[direction[1]]
     if curve := re.search(r"缓入缓出|缓出", prompt):
         fields["motion_ease"] = "smooth" if curve[0] == "缓入缓出" else "out"
@@ -435,8 +505,9 @@ def new_shape(prompt, ratio):
     match = re.search(SHAPE_TERM, prompt)
     name = match[0] if match else "图形"
     shape = SHAPE_NAMES.get(name,"rect")
-    wide = shape in ("rect", "pill", "arrow", "line")
-    w,h = {"line":(420,33),"arrow":(300,76),"pill":(430,117),"rect":(435,166)}.get(shape,(182,182))
+    wide = shape in ("rect", "pill", "arrow", "line", "route")
+    w,h = {"line": (420,33), "route": (360,125), "pointer": (60,74), "arrow": (300,76),
+           "pill": (430,117), "rect": (435,166)}.get(shape,(182,182))
     if not wide and ratio == "9:16":
         w *= 256/81
     color = requested_color(prompt)
@@ -456,6 +527,7 @@ def chat_operations(prompt, windows, project, index, refs, templates):
                     r"(?:不变|别改|不用改|不要改|保持原样|保持不变)[。！!？?\s]*$", "", prompt)
     quoted = re.findall(r'[「『“"《]([^」』”"》]+)[」』”"》]', prompt)
     quoted_value = quoted[-1] if quoted else ""
+    request = CHAT_QUOTE.sub(lambda match: " " * len(match[0]), prompt)
     visual = {key: row for key, row in windows.items() if row[3] in ("text", "shape", "image")}
     shots = {key: row[0] for key, row in windows.items() if row[3] == "shot"}
     audio = {key: row[1] for key, row in windows.items() if row[3] == "audio"}
@@ -464,10 +536,11 @@ def chat_operations(prompt, windows, project, index, refs, templates):
     selected_templates = [ref for ref in refs if ref in templates]
     target_role = ("music" if re.search(r"音乐|BGM", prompt, re.I) else "effect" if "音效" in prompt
                    else "voice" if re.search(r"配音|旁白", prompt) else None)
-    adding = bool(re.search(r"加入|加上|加个|加一|添加|新增|增加|新建|插入|放入|放上", prompt))
-    deleting = bool(re.search(r"删除|删掉|删了|移除|去掉|清除|清空", prompt))
-    renaming = bool(re.search(r"改名|重命名|命名为|名称改|名字改|名称设|名字设|叫作", prompt))
-    replacing = bool(re.search(r"替换|更换|换成|改用|换掉|换为|改成|用.{0,32}替换", prompt))
+    adding = bool(re.search(r"加入|加上|加个|加一|添加|新增|增加|新建|插入|放入|放上", request))
+    deleting = bool(re.search(r"删除|删掉|删了|移除|去掉|清除|清空", request))
+    renaming = bool(re.search(r"改名|重命名|命名为|名称改|名字改|名称设|名字设|叫作", request))
+    replace_verb = re.search(r"替换|更换|换成|改用|换掉|换为|改成|改为|写成", request)
+    replacing = bool(replace_verb)
 
     def op(target, operation="patch", **fields):
         return [{"target": target, "op": operation, "fields": fields}]
@@ -478,21 +551,23 @@ def chat_operations(prompt, windows, project, index, refs, templates):
         return next(iter(values))
 
     def numeric(pattern):
-        match = re.search(pattern, prompt, re.I)
+        match = re.search(pattern, request, re.I)
         return float(match[1]) if match else None
 
     def pick(kind):
         return one(media[kind], kind + "引用")
 
     def targets(candidates):
-        names = {key: row for key, row in candidates.items() if row[1]["name"] in prompt
-                 or quoted and quoted[0] in (row[1]["name"], row[1]["text"])}
-        if not names and quoted and len(quoted[0]) >= 3:
-            names = {key:row for key,row in candidates.items() if quoted[0] in row[1]["text"]}
+        target = prompt[:replace_verb.start()] if replacing else prompt
+        original = CHAT_QUOTE.search(target)
+        names = {key: row for key, row in candidates.items() if row[1]["name"] in target
+                 or original and original[1] in (row[1]["name"], row[1]["text"])}
+        if not names and original and len(original[1]) >= 3:
+            names = {key: row for key, row in candidates.items() if original[1] in row[1]["text"]}
         if names:
             longest = max(len(row[1]["name"]) for row in names.values())
             return {key: row for key, row in names.items() if len(row[1]["name"]) == longest}
-        if "标题" in prompt:
+        if "标题" in target:
             titles = {key: row for key, row in candidates.items() if row[1].get("template_field") == "title"
                       or row[1]["name"] in ("主标题", "镜头主标题", "标题")}
             if titles:
@@ -520,8 +595,8 @@ def chat_operations(prompt, windows, project, index, refs, templates):
         for label, key in [("字号", "size"), ("字重", "weight"), ("纵向位置|顶边", "top")]:
             if (value := numeric(r"(?:" + label + r")\s*(?:改为|改成|设为|调到|为|到)?\s*(\d+(?:\.\d+)?)")) is not None:
                 style[key] = value
-        if color := re.search(r"#[\da-fA-F]{6}\b", prompt):
-            style["color"] = color[0]
+        if not quoted_value and (color := requested_color(prompt)):
+            style["color"] = color
         if style:
             return op("captions", "style", **style)
         if quoted_value:
@@ -669,7 +744,7 @@ def chat_operations(prompt, windows, project, index, refs, templates):
         shape_fields = {}
         if replacement := re.search(r"(?:改成|改为|变成|形状设为)\s*(?:一个)?(" + SHAPE_TERM + ")",prompt):
             shape_fields["shape"] = SHAPE_NAMES[replacement[1]]
-        for caption,key in (("线宽","stroke_width"),("起始角度","arc_start"),("扫过角度","arc_sweep")):
+        for caption,key in (("线宽","stroke_width"),("起始角度","arc_start"),("扫过角度","arc_sweep"),("倾斜度","line_tilt")):
             value = numeric(caption + r"\s*(?:改成|改为|调整到|调到|设为|为|到)?\s*(-?\d+(?:\.\d+)?)")
             if value is not None:
                 shape_fields[key] = value
@@ -751,7 +826,7 @@ def chat_operations(prompt, windows, project, index, refs, templates):
         fields = {}
         for label, field in [("字号","size"),("字重","weight"),("宽度","w"),("高度","h"),
                              ("透明度","opacity"),("缩放(?:比例)?","scale"),("圆角","radius"),("焦点","focus_y")]:
-            match = re.search(label + r"\s*(?:改成|改为|设为|调到|加到|为|到|=)?\s*(\d+(?:\.\d+)?)\s*([%％])?", prompt)
+            match = re.search(label + r"\s*(?:改成|改为|设为|调到|加到|为|到|=)?\s*(\d+(?:\.\d+)?)\s*([%％])?", request)
             if match:
                 value = float(match[1])
                 fields[field] = value / 100 if match[2] and field in ("opacity", "scale") else value
@@ -765,20 +840,22 @@ def chat_operations(prompt, windows, project, index, refs, templates):
             prior = next((change["fields"][direction] for change in reversed(layer.get("changes", []))
                           if change["start"] <= left < change["end"] and direction in change["fields"]), 0)
             fields[direction] = prior + float(move[2]) * (-1 if move[1] in "左上" else 1)
-        if "宋体" in prompt or "黑体" in prompt:
-            fields["font"] = "serif" if "宋体" in prompt else "sans"
-        if alignment := re.search(r"左对齐|右对齐|居中对齐|文字居中", prompt):
+        if "宋体" in request or "黑体" in request:
+            fields["font"] = "serif" if "宋体" in request else "sans"
+        if alignment := re.search(r"左对齐|右对齐|居中对齐|文字居中", request):
             fields["align"] = "left" if alignment[0].startswith("左") else "right" if alignment[0].startswith("右") else "center"
         if re.search(r"取消隐藏|显示图层|显示.*水印|显示.*标题", prompt):
             fields["hidden"] = False
         if re.search(r"显示整图|填满画框|铺满画框", prompt):
             fields["fit"] = "contain" if "整图" in prompt else "cover"
         if fields and not adding:
-            if color := requested_color(prompt):
+            if color := requested_color(request):
                 fields["color"] = color
             if quoted_value and replacing:
                 fields["text"] = quoted_value
             return op(one(selected, "图层"), **fields)
+        if quoted_value and replacing and re.search(r"这行字|文字|文案|标题|文本", request):
+            return op(one([key for key, row in selected.items() if row[3] == "text"], "文字图层"), text=quoted_value)
         if not quoted_value and not requested_color(prompt) and re.search(r"这行字|文字|文案|标题|文本", prompt):
             literal = re.search(r"(?:改成|改为|换成|替换为|写成)\s*([^，。；！？,;\n]+)", prompt)
             if literal and not re.search(r"一点|对齐|居中|字号|字体|颜色|透明|放大|缩小", literal[1]):
@@ -917,7 +994,8 @@ def propose_video_layers(project, index, start, end, tracks, prompt):
             "provider": provider, "start": start, "end": end}
 
 
-def propose(data, index, *, chat_mode=False, scoped=True, templates=None, preferences=(), video_reference="", conversation=None):
+def propose(data, index, *, chat_mode=False, scoped=True, templates=None, preferences=(), video_reference="", conversation=None,
+            component=False):
     project = m.normalize_project(data["project"], index)
     total = timeline.duration(project)
     start = m.number(data["start"], 0, total)
@@ -929,9 +1007,11 @@ def propose(data, index, *, chat_mode=False, scoped=True, templates=None, prefer
     whole = chat_mode and not scoped
     if (not tracks and not whole) or not prompt:
         raise ValueError("选择目标轨道并输入修改意见")
-    if data.get("source_frame") is True:
+    if component and (whole or not tracks or any(not key.startswith(("layer:", "group:")) for key in tracks)):
+        raise ValueError("请先定位要修改的组件。")
+    if not component and data.get("source_frame") is True:
         return propose_video_layers(project, index, start, end, tracks, prompt)
-    if data.get("split") or re.search(r"拆层|拆成.{0,12}(子层|图层)|拆分.{0,8}图层", prompt):
+    if not component and (data.get("split") or re.search(r"拆层|拆成.{0,12}(子层|图层)|拆分.{0,8}图层", prompt)):
         return split_selected(project,index,data.get("folder",flow.DEFAULT),start,end,tracks,prompt,data.get("split", ""))
     reviewed = set()
     if chat_mode and ("字幕" in prompt or tracks == {"captions"}):
@@ -986,12 +1066,15 @@ def propose(data, index, *, chat_mode=False, scoped=True, templates=None, prefer
     try:
         operations = (chat_operations(prompt, windows, project, index, refs, templates or {}) if chat_mode
                       else local_operations(prompt, windows))
-    except AmbiguousTarget:
-        raise
     except ValueError as local_error:
+        if isinstance(local_error, AmbiguousTarget) and not component:
+            raise
         operations = None
         guidance = str(local_error)
     def apply(operations):
+        if component and any(isinstance(item, dict) and isinstance(item.get("fields"), dict) and
+                             "group" in item["fields"] for item in operations):
+            raise ValueError("组件的图层必须保留在原来的组内。")
         result = apply_operations(project, index, start, end, tracks, operations, **options)
         focus = []
         for entry in operations:
@@ -1021,11 +1104,11 @@ def propose(data, index, *, chat_mode=False, scoped=True, templates=None, prefer
             '把用户明确提出的改动转成 {"operations":[{"target":"给定ID","op":"patch","fields":{}}]}。'
             '只输出有请求依据的修改，不改无关目标。颜色使用六位十六进制。'
             'patch 对图层支持 x/y/w/h/dx/dy/color/hidden/opacity/scale，文字支持 text/size/weight/align/font(serif或sans)，'
-            '图形支持 radius、shape、stroke_width、arc_start、arc_sweep，图片支持 asset/fit/focus_y，'
+            '图形支持 radius、shape、stroke_width、arc_start、arc_sweep、line_tilt，图片支持 asset/fit/focus_y，'
             '镜头支持 bg/background，音轨支持 volume/muted。shape 支持 rect/pill/ellipse/triangle/diamond/hexagon/arrow/line/ring/arc/check。'
             '整镜可 set(name,duration,asset,offset,fit)、delete、duplicate、reorder(index 从0开始)、apply-template(template)。'
             '完整图层可 set(name,group,start,end,motion,motion_duration,motion_direction,motion_ease,text_source)、'
-            'delete、reorder(index)、keyframe(time,x,y,opacity,scale)。motion 支持 none/fade/rise/slide/reveal/zoom/pop/flip/trace，'
+            'delete、reorder(index)、keyframe(time,x,y,opacity,scale)。motion 支持 none/fade/rise/slide/reveal/iris/zoom/pop/flip/trace/count，'
             'motion_direction 支持 left/right/up/down，motion_ease 支持 out/smooth。'
             '或 remove-keyframe(time)。关键帧 time 用全片秒数，图层 start/end 用镜头内秒数。'
             '新图层可 add(type=text,shape,image及该类型属性)，或 add-group(name)。'
@@ -1044,9 +1127,17 @@ def propose(data, index, *, chat_mode=False, scoped=True, templates=None, prefer
                        captions=[cue for cue in project["captions"] if cue["start"] < end and cue["end"] > start][:80])
         if conversation:
             payload["conversation"] = conversation
+        if component:
+            instruction += (
+                '截图已经定位到单一组件，给定目标只包含这个组件的图层或组。只能修改这些目标。'
+                '用户只说不好看或不协调时，做小幅的对齐、尺寸、留白、圆角或配色调整，保留文字和原有动效。'
+                '多层组件按子层分别调整，用同一风格，避免和相邻内容重叠。不可重新归组。'
+            )
+            payload["canvas"] = {"ratio": project["ratio"], "background": project.get("background")}
         for target, (_, layer, _, kind) in zip(targets, windows.values()):
             target.update({key: layer[key] for key in ("x","y","w","h","start","end","duration","role","asset","group",
-                                                        "font","size","color","motion","motion_direction","motion_ease","offset")
+                                                        "font","size","color","motion","motion_direction","motion_ease","offset",
+                                                        "shape","radius")
                            if key in layer})
             if kind == "shot":
                 target["number"] = next(i for i, item in enumerate(project["scenes"], 1) if item["id"] == target["id"])
@@ -1061,7 +1152,7 @@ def propose(data, index, *, chat_mode=False, scoped=True, templates=None, prefer
     return {**result, "provider": provider, "start": start, "end": end}
 
 
-def propose_chat(project, text, scope, index, refs, templates, folder, *, inherited=None, preferences=(), video_reference="", conversation=None):
+def chat_parts(text):
     split = re.compile(r'[「『“"《][^」』”"》]*[」』”"》]|(?P<break>[；;\n]+|[，,]\s*(?:再|然后|并且|同时)\s*)')
     parts, start_at = [], 0
     for match in split.finditer(text):
@@ -1069,14 +1160,26 @@ def propose_chat(project, text, scope, index, refs, templates, folder, *, inheri
             parts.append(text[start_at:match.start()].strip())
             start_at = match.end()
     parts.append(text[start_at:].strip())
+    return [part for part in parts if part]
+
+
+def propose_chat(project, text, scope, index, refs, templates, folder, *, inherited=None, preferences=(), video_reference="",
+                 conversation=None, component=False):
     current, summary, reports = project, [], []
     if not scope and inherited and re.search(r"^(再|继续|把它|这张|这条|刚才|上一条)", text) and not (
             time_span(text) or ordinal(text, "镜句条") is not None):
         scope = inherited
-    for part in (part for part in parts if part):
+    for part in chat_parts(text):
+        if not component and (style := mg_edit.request(part, refs)):
+            result = mg_edit.propose(current, index, style, position=ordinal(part, "镜"), selection=scope,
+                                     default=bool(re.search(r"默认风格|工程风格|项目风格", part)))
+            current, selection = result["project"], result["selection"]
+            summary.extend(result["summary"])
+            reports.append(result)
+            continue
         selected_clip = scope.get("clip") if scope else None
         command = timing_command(part)
-        exact = scope if selected_clip else named_timing_scope(current, part) if command and not scope else None
+        exact = scope if selected_clip else named_timing_scope(current, part) if command and not scope and not component else None
         if exact and command:
             result = timeline.retime_clip(current, index, exact, command)
             current, selection = result["project"], result["selection"]
@@ -1094,7 +1197,7 @@ def propose_chat(project, text, scope, index, refs, templates, folder, *, inheri
         source_frame = bool(re.search(r"识别原画|复刻当前画面|拆解原画|提取原画.*图层", part))
         result = propose({**selection, "project": current, "prompt": part, "refs": refs, "folder": folder,
                           "source_frame": source_frame}, index, chat_mode=True, scoped=scoped, templates=templates,
-                         preferences=preferences, video_reference=video_reference, conversation=conversation)
+                         preferences=preferences, video_reference=video_reference, conversation=conversation, component=component)
         current = result["project"]
         if selected_clip and selected_clip["kind"] in ("audio", "shot"):
             items = current["audio"] if selected_clip["kind"] == "audio" else current["scenes"]

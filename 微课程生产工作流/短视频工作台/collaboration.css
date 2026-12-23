@@ -1,6 +1,8 @@
 #workspace-controls{display:grid;gap:7px;margin:4px 0 8px;padding:8px;border:1px solid var(--line);border-radius:9px}
 #workspace-controls[hidden]{display:none}
 #workspace-controls select{width:100%;font-weight:700}
+.workspace-login{display:block;padding:7px 8px;border:1px solid var(--line);border-radius:7px;background:#fff;font-weight:700;text-decoration:none}
+.workspace-login:hover{background:var(--light,#edf5ea)}
 .workspace-dialog{width:min(900px,94vw);max-width:94vw;max-height:86vh;overflow:auto}
 .workspace-actions{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
 .workspace-dialog>.workspace-actions{justify-content:space-between}

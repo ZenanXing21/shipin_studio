@@ -11,10 +11,12 @@ let previousFrame = null;
 window.__hf = {async seek(t, allowReuse = false) {
   paint(stage, project, t, id => assets[id]);
   const video = stage.querySelector('video');
-  const frame = allowReuse && !video ? stage.outerHTML : null;
+  const skins = [...stage.querySelectorAll('canvas.rig-skin:not([hidden])')];
+  const frame = allowReuse && !video && !skins.length ? stage.outerHTML : null;
   if (frame !== null && frame === previousFrame) return false;
   await document.fonts.ready;
   await Promise.all([...stage.querySelectorAll('img')].map(img => img.decode()));
+  await Promise.all(skins.map(canvas => canvas.skinReady));
   if (video && (video.seeking || video.readyState < 2)) {
     await new Promise((resolve, reject) => {
       const timer = setTimeout(() => reject(Error('视频素材不能定位到当前帧')), 7000);

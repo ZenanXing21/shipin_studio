@@ -17,9 +17,13 @@ OPEN = re.compile(
 REFERENCE = re.compile(r"参考|借鉴|照着|类似|同款|仿照|取材|对标|学一下|照(?:它|这段|这个)|"
                        r"(?:按(?:照)?|沿用|用)(?:这个|它|原片|这段|那个)[^。]{0,12}(?:风格|节奏|构图|排版|版式)")
 REFERENCE_ONLY = re.compile(r"(?:只|仅|就是|先|当|作为|用作|留作|供|拿来)[^，。；]{0,12}参考(?:材料|资料|素材)?|先收着|先存着")
-ANALYZE = re.compile(r"分析|拆解.{0,10}(?:结构|节奏|手法|构图|设计)|讲了什么|讲什么|说了什么|是什么内容|总结|概括|"
+ANALYZE = re.compile(r"分析|拆解.{0,10}(?:结构|节奏|手法|构图|设计|动效|动画|转场)|讲了什么|讲什么|说了什么|是什么内容|总结|概括|"
                      r"比较.{0,28}(?:构图|画面|内容|节奏|风格)|看(?:一下|下|看).{0,14}(?:内容|讲的)|"
-                     r"画面.{0,6}(?:有什么|有哪些|是什么)|(?:这个|这段|这个视频|片头|这条片).{0,8}(?:怎么|如何)(?:做|剪|设计)")
+                     r"画面.{0,6}(?:有什么|有哪些|是什么)|(?:这个|这段|这个视频|片头|这条片).{0,8}(?:怎么|如何)(?:做|剪|设计)|"
+                     r"(?:动效|动画|转场).{0,8}(?:怎么|如何)(?:做|实现|设计)")
+TEMPLATE_REQUEST = re.compile(r"(?:做成|制成|制作成|重建成|封装(?:成|为)?|提炼(?:成|为)|抽取(?:成|为)|提取|生成|复刻成)"
+                              r"[^。？！\n]{0,20}模板|模板化")
+NO_TEMPLATE = re.compile(r"(?:不需要|不用|不要|不必|先别|先不|暂不|别|无需|禁止|怎么|如何)[^。？！\n]{0,14}$")
 NEW_CONTENT = re.compile(r"(?:重新|新)?(?:写|做|制作|生成|设计|出|创作|仿做)[^。？！\n]{0,28}(?:视频|成片|短片|分镜|模板|口播|文案|片头|动效|动画)|"
                          r"再做一[条段版个]|另做一[条段版个]|做个新的|换个主题")
 CURRENT = re.compile(r"(?:当前|本|已经在做的)(?:工程|项目|片子|视频|镜头|时间线)|选中(?:的)?(?:镜头|片段|图层)|这次选区")
@@ -65,7 +69,7 @@ def semantic_sources(use, requested, candidates, refs, index):
     requested = requested if isinstance(requested, list) else []
     selected = [key for key in candidates if key in requested]
     possible = selected or video_ids(refs, index) or candidates
-    maximum = 1 if use in {"open", "edit"} else 2
+    maximum = 1 if use in {"open", "edit", "template"} else 2
     if not possible or len(possible) > maximum or not selected and (requested or len(possible) > 1):
         return "clarify", possible
     return use, possible
@@ -79,6 +83,18 @@ def named(text, keys, index):
     return matches
 
 
+def template_source_choice(text, keys, index):
+    choice = re.sub(r"^(?:就用|使用|参考|选择|用|选)\s*", "", text).strip("「」『』\"。！! \t").casefold()
+    matches = [key for key in keys if choice in {index[key]["title"].casefold(), Path(index[key]["title"]).stem.casefold()}]
+    if len(matches) == 1:
+        return matches[0]
+    if VIDEO_ORDINAL.fullmatch(choice):
+        order = edits.ordinal(choice, "条段部份个")
+        if order is not None and 0 <= order < len(keys):
+            return keys[order]
+    return None
+
+
 def source_ids(text, attached, history, index, *, is_editor):
     recent = [video_ids(line.get("refs", []), index) for line in reversed(history[-16:]) if line["role"] == "user"]
     historic = named(text, list(dict.fromkeys(key for row in recent for key in row)), index) if text else []
@@ -86,10 +102,13 @@ def source_ids(text, attached, history, index, *, is_editor):
         return named(text, attached, index) or historic or attached
     if historic:
         return historic
-    if is_editor and not REFERENCE.search(text) and not ANALYZE.search(text):
+    last = history[-1].get("artifact", {}) if history else {}
+    template_scope = requests_template(text) and (re.search(r"动效|动画|转场|片头|片尾", text)
+                                                   or last.get("kind") == "source-material")
+    if is_editor and not template_scope and not REFERENCE.search(text) and not ANALYZE.search(text):
         return []
-    if recent and (VIDEO_WORD.search(text) or VIDEO_ORDINAL.search(text) or OPEN.fullmatch(text) or CONCRETE_EDIT.search(text)):
-        last = history[-1].get("artifact", {})
+    if recent and (template_scope or VIDEO_WORD.search(text) or VIDEO_ORDINAL.search(text)
+                   or OPEN.fullmatch(text) or CONCRETE_EDIT.search(text)):
         if last.get("kind") == "source-material" and (retained := video_ids(last.get("material_refs", []), index)):
             return retained
         # Only follow an implicit reference to the last message that used media.
@@ -99,6 +118,14 @@ def source_ids(text, attached, history, index, *, is_editor):
         if re.search(r"刚才|之前|前面|上传的|附件", text):
             return next((row for row in recent if row), [])
     return []
+
+
+def requests_template(text):
+    if HOW_TO.search(text):
+        return False
+    clauses = re.split(r"[，,；;。？！!?\n]", text)
+    return any(not NO_TEMPLATE.search(clause[:match.start()])
+               for clause in clauses for match in TEMPLATE_REQUEST.finditer(clause))
 
 
 def resolve(text, refs, history, index, *, is_editor=False, scoped=False):
@@ -134,7 +161,9 @@ def resolve(text, refs, history, index, *, is_editor=False, scoped=False):
     open_source = OPEN.fullmatch(head) or OPEN.fullmatch(head.replace("视频", "", 1)) or re.search(
         r"(?:复刻|重建|还原|复制|导入).{0,18}(?:可编辑|工程|时间线)|(?:打|点)开(?:.{0,12}的)?(?:编辑器|时间线)", head)
     explicit_edit = CONCRETE_EDIT.search(head)
-    if has_reference and (has_new_content or explicit_edit or CURRENT.search(head)):
+    if requests_template(head):
+        intent = "template"
+    elif has_reference and (has_new_content or explicit_edit or CURRENT.search(head)):
         intent = "reference"
     elif has_analysis and not (explicit_edit and not no_edit):
         intent = "analyze"
@@ -166,7 +195,7 @@ def resolve(text, refs, history, index, *, is_editor=False, scoped=False):
                 keys = chosen
         if has_reference and intent in {"open", "edit"}:
             intent = "reference" if has_new_content or explicit_edit else "collect"
-    if (intent in {"open", "edit"} and len(keys) != 1) or (intent in {"reference", "analyze"} and len(keys) > 2):
+    if (intent in {"open", "edit", "template"} and len(keys) != 1) or (intent in {"reference", "analyze"} and len(keys) > 2):
         return "clarify", keys
     return intent, keys
 
@@ -179,6 +208,20 @@ def related_subtitle(source, refs, index, *, single_video=True):
     return options[0] if len(options) == 1 else ""
 
 
+def reference_span(request, length):
+    span = edits.time_span(request)
+    if not span:
+        opening = re.search(r"片头|开头|开场", request)
+        ending = re.search(r"片尾|结尾|收尾", request)
+        seconds = re.search(r"(前|后)\s*(\d+(?:\.\d+)?)\s*秒", request)
+        segment = float(seconds[2]) if seconds else min(12, length)
+        if (opening or seconds and seconds[1] == "前") and not ending:
+            span = 0, segment
+        elif (ending or seconds and seconds[1] == "后") and not opening:
+            span = max(0, length - segment), length
+    return (min(span[0], length), min(span[1], length)) if span else (0, length)
+
+
 def evidence(keys, refs, index, request, *, analysis=False):
     visual = providers.vision_settings()
     frames, sources = [], []
@@ -186,17 +229,7 @@ def evidence(keys, refs, index, request, *, analysis=False):
         item = index[key]
         length = item["seconds"]
         times = []
-        span = edits.time_span(request)
-        if not span:
-            opening = re.search(r"片头|开头|开场", request)
-            ending = re.search(r"片尾|结尾|收尾", request)
-            seconds = re.search(r"(?:前|后)\s*(\d+(?:\.\d+)?)\s*秒", request)
-            segment = float(seconds[1]) if seconds else min(12, length)
-            if opening and not ending:
-                span = 0, segment
-            if ending and not opening:
-                span = max(0, length - segment), length
-        start, end = (min(span[0], length), min(span[1], length)) if span else (0, length)
+        start, end = reference_span(request, length)
         if visual and end > start:
             for fraction in (.03, .35, .68, .91):
                 at = round(start + (end - start) * fraction, 2)

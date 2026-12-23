@@ -6,15 +6,22 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
 from unittest.mock import Mock, patch
+from zipfile import ZipFile
+
 from PIL import Image
 
+import caption_edits
 import collaboration
 import model as m
 import motion_assets
 import production as flow
+import providers
 import server
 import session_memory
+import storyboard_visuals
 import team_assets
+import visual_assets
+import visual_outline
 
 
 class ConversationTests(TestCase):
@@ -34,10 +41,259 @@ class ConversationTests(TestCase):
         return server.chat_turn({"id": self.video["id"], "request_id": identity, "text": text, "version": version, **extra},
                                 flow.DEFAULT, None)["state"]
 
+    def step(self, state, action, **fields):
+        return server.production_step({"id": state["id"], "version": state["version"], "action": action, **fields},
+                                      flow.DEFAULT)
+
     def image(self, color="#348F63"):
         out = BytesIO()
         Image.new("RGB", (128, 72), color).save(out, format="PNG")
         return out.getvalue()
+
+    def test_rename_while_rendering_preserves_both_name_and_result(self):
+        video = self.video["id"]
+        handler = Mock(space=None, account=None)
+        media = Mock()
+        media.export.return_value = {"id": "preview-test"}
+
+        def render(_state, project, *_args, **_kwargs):
+            self.assertIn((m.data_dir(), video), server.ACTIVE_STEPS)
+            renamed = server.StudioHandler.mutate(handler, "/api/conversation-rename", {
+                "id": video, "folder": flow.DEFAULT, "name": "正在生成的短片"})
+            self.assertEqual(renamed["name"], "正在生成的短片")
+            project["ratio"] = "9:16"
+            return server.chat.answer("已生成视频。", {"kind": "video", "project": video})
+
+        with patch("conversation.run", side_effect=render), patch("server.release_version", return_value="test"):
+            result = server.chat_turn({"id": video, "request_id": "rename-during-render", "version": 0,
+                                       "text": "生成视频"}, flow.DEFAULT, media)
+
+        saved = m.read_json(flow.timeline_path(video))
+        self.assertEqual(saved, result["project"])
+        self.assertEqual((saved["name"], saved["ratio"]), ("正在生成的短片", "9:16"))
+        self.assertEqual(result["state"]["preview"], "preview-test")
+        self.assertEqual(media.export.call_args.args[0]["name"], "正在生成的短片")
+
+    def test_rename_during_stage_transition_is_kept_in_the_finished_timeline(self):
+        video = self.video["id"]
+        handler = Mock(space=None, account=None)
+
+        def finish(state, _data, _index, _templates, *, project, **_kwargs):
+            server.StudioHandler.mutate(handler, "/api/conversation-rename", {
+                "id": video, "folder": flow.DEFAULT, "name": "制作中的会话"})
+            return {**state, "stage": "edit", "version": state["version"] + 1}, {**project, "ratio": "9:16"}
+
+        with patch("production.transition", side_effect=finish):
+            result = self.step(self.video, "approve")
+
+        self.assertEqual(result["state"]["stage"], "edit")
+        saved = m.read_json(flow.timeline_path(video))
+        self.assertEqual(saved, result["project"])
+        self.assertEqual((saved["name"], saved["ratio"]), ("制作中的会话", "9:16"))
+
+    def test_reply_merges_a_word_split_across_subtitles_and_retains_the_source_version(self):
+        cues = [
+            {"start": .1, "end": .3, "text": "大家好"},
+            {"start": .35, "end": .9, "text": "和大家快速聊聊 Python 这门编程语",
+             "words": [{"start": .6, "text": "编程语"}]},
+            {"start": .95, "end": 1.05, "text": "言", "words": [{"start": .95, "text": "言"}]},
+            {"start": 1.2, "end": 1.8, "text": "欢迎大家"},
+        ]
+        state = flow.read_state(self.video["id"])
+        state["messages"] = [{"id": "original-captions", "role": "assistant", "text": "字幕已生成。",
+                              "artifact": {"kind": "captions", "voice": self.voice, "script_text": "",
+                                           "timing": {"duration": 2, "cuts": [1.2], "cues": cues}}}]
+        m.save_json(flow.meta_path(self.video["id"]), state)
+        with (
+            patch("conversation.semantic_route", return_value={"intent": "chat", "reply": "可以手动修改。"}),
+            patch("providers.structured") as model,
+        ):
+            updated = self.send("这门编程语言要连接起来", "join-programming-language", state["version"])
+        model.assert_not_called()
+        self.assertEqual(updated["messages"][0]["artifact"]["timing"]["cues"], cues)
+        reply = updated["messages"][-1]
+        self.assertIn("第 2、3 条", reply["text"])
+        artifact = reply["artifact"]
+        merged = {"start": .35, "end": 1.05, "text": "和大家快速聊聊 Python 这门编程语言",
+                  "words": [*cues[1]["words"], *cues[2]["words"]]}
+        self.assertEqual(artifact["timing"]["cues"], [cues[0], merged, cues[-1]])
+        self.assertEqual(artifact["timing"]["cuts"], [1.2])
+        self.assertEqual(artifact["voice"], self.voice)
+        exported = m.read_srt(m.asset_index()[artifact["asset"]]["path"])
+        self.assertEqual(exported[1], {key: merged[key] for key in ("start", "end", "text")})
+
+    def test_inline_choice_changes_only_the_selected_word_and_preserves_timing(self):
+        cues = [{"text": word, "start": i / 2, "end": (i+1) / 2}
+                for i, word in enumerate(["认识人", "工智能", "学习人", "工智能"])]
+        cues[2]["words"] = [{"text": "学习", "start": 1}, {"text": "人", "start": 1.38}]
+        state = flow.read_state(self.video["id"])
+        state["messages"] = [{"id": "caps", "role": "assistant", "text": "字幕已生成。",
+                              "artifact": {"kind": "captions", "voice": self.voice, "script_text": "原始口播稿",
+                                           "timing": {"duration": 2, "cuts": [1], "cues": cues}}}]
+        m.save_json(flow.meta_path(state["id"]), state)
+        with patch("conversation.semantic_route", side_effect=AssertionError("local editing expected")):
+            state = self.send("把人和工拼接在一起", "join-words", state["version"])
+            card = state["messages"][-1]
+            self.assertEqual(card["artifact"]["kind"], "caption-choices")
+            self.assertEqual(len(card["artifact"]["options"]), 2)
+            state = self.send("第 2 处", "pick-join", state["version"], action="caption-pick", source=card["id"])
+            result = state["messages"][-1]["artifact"]
+            self.assertEqual(result["script_text"], "原始口播稿")
+            edited = result["timing"]["cues"]
+            self.assertEqual(edited[:2], cues[:2])
+            self.assertEqual([(c["text"], c["start"], c["end"]) for c in edited[2:]],
+                             [("学习", 1, 1.38), ("人工智能", 1.38, 2)])
+            state = self.send("把第 4 条字幕的「智能」改成「智慧」", "word-swap", state["version"])
+            self.assertEqual(state["messages"][-1]["artifact"]["timing"]["cues"][3]["text"], "人工智慧")
+            state = self.send("第4条在「人工」后换行", "word-split", state["version"])
+            self.assertEqual([c["text"] for c in state["messages"][-1]["artifact"]["timing"]["cues"]][-2:],
+                             ["人工", "智慧"])
+            state = self.send("合并第4行和第5行", "join-by-number", state["version"])
+            self.assertEqual(len(state["messages"][-1]["artifact"]["timing"]["cues"]), 4)
+
+    def test_caption_targeting_ignores_questions_negations_and_other_resources(self):
+        cues = [{"start": 0, "end": 1, "text": "你"}, {"start": 1, "end": 2, "text": "好"}]
+        for text in ("怎么合并第1行和第2行？", "不要把你和好拼接在一起", "把口播稿中的「你」换成「您」",
+                     "把第1个镜头和第2个镜头合并"):
+            self.assertFalse(caption_edits.targets_captions(text, cues, True), text)
+        self.assertFalse(caption_edits.changes("合并第1和第3条", cues))
+        self.assertFalse(caption_edits.changes("把好和你拼在一起", cues))
+
+    def test_caption_merge_through_guided_chat_retains_cuts_and_words_on_later_cues(self):
+        cues = [{"start": .1, "end": .6, "text": "希望大家顺利迈", "words": [{"start": .4, "text": "顺利迈"}]},
+                {"start": .6, "end": .95, "text": "出第一步", "words": [{"start": .65, "text": "出第一步"}]},
+                {"start": 1.2, "end": 1.8, "text": "下面开始", "words": [{"start": 1.4, "text": "开始"}]}]
+        state = flow.read_state(self.video["id"])
+        state["stage"] = "timing"
+        state["drafts"] = {"audio": {"asset": self.voice},
+                          "timing": {"duration": 2, "cuts": [.6, 1.2], "cues": cues}}
+        m.save_json(flow.meta_path(state["id"]), state)
+        updated = self.send("把「顺利迈」和「出第一步」连起来", "guided-join", state["version"], action="edit-captions")
+        self.assertEqual(updated["stage"], "timing")
+        self.assertEqual(updated["drafts"]["timing"]["cuts"], [.6, 1.2])
+        self.assertEqual(updated["drafts"]["timing"]["cues"], [
+            {"start": .1, "end": .95, "text": "希望大家顺利迈出第一步", "words": [*cues[0]["words"], *cues[1]["words"]]},
+            cues[2],
+        ])
+
+    def test_chat_uses_new_audio_timestamps_when_recent_subtitles_are_reported_inaccurate(self):
+        script = "因为我们点单时只喊了一句。给我水。"
+        old = [{"start": .1, "end": .5, "text": "因为我们点单时只"},
+               {"start": .5, "end": .95, "text": "喊了一句"},
+               {"start": .95, "end": 1.5, "text": "给我水"}]
+        state = flow.read_state(self.video["id"])
+        state["messages"] = [{"role": "assistant", "id": "misaligned", "text": "字幕已生成。",
+                              "artifact": {"kind": "captions", "voice": self.voice, "script_text": script,
+                                           "timing": {"duration": 2, "cuts": [], "cues": old}}}]
+        m.save_json(flow.meta_path(state["id"]), state)
+        recognized = [{"start": .22, "end": 1.92, "text": script, "words": [
+            {"start": .22, "text": "因为我们点单时"}, {"start": .8, "text": "只喊了一句"},
+            {"start": 1.42, "text": "给我水"},
+        ]}]
+
+        def resegment(_instruction, data, validate, **_):
+            self.assertEqual(data["request"], "对的不是很准，重新修改。")
+            self.assertEqual(data["text"], script)
+            self.assertEqual(data["old_lines"], [cue["text"] for cue in old])
+            return "fixture", validate({"lines": ["因为我们点单时只喊了一句。", "给我水。"]})
+
+        with (patch("conversation.semantic_route", return_value={"intent": "chat", "action": "answer"}),
+              patch("providers.capabilities", return_value={"asr": True}),
+              patch("providers.transcribe", return_value=recognized) as transcribe,
+              patch("providers.structured", side_effect=resegment), patch("captions.audio_pauses") as pauses):
+            updated = self.send("对的不是很准，重新修改。", "reflow-recent-captions", state["version"])
+        transcribe.assert_called_once_with(m.asset_index()[self.voice]["path"], seconds=2)
+        pauses.assert_not_called()
+        reply = updated["messages"][-1]
+        self.assertIn("从 3 条调整为 2 条", reply["text"])
+        timeline = reply["artifact"]["timing"]
+        self.assertEqual(timeline["source"], "asr")
+        expected = [{"start": .22, "end": 1.42, "text": "因为我们点单时只喊了一句。"},
+                    {"start": 1.42, "end": 1.92, "text": "给我水。"}]
+        self.assertEqual(m.read_srt(m.find_asset(reply["artifact"]["asset"])["path"]), expected)
+
+    def test_guided_subtitle_reflow_updates_draft_with_measured_audio_pauses(self):
+        script = "这门编程语言很简单。下面开始。"
+        old = [{"start": .1, "end": .6, "text": "这门编程语"},
+               {"start": .6, "end": .95, "text": "言很简单"},
+               {"start": 1.2, "end": 1.8, "text": "下面开始"}]
+        state = flow.read_state(self.video["id"])
+        state["stage"] = "timing"
+        state["drafts"] = {"audio": {"asset": self.voice, "script_text": script},
+                           "timing": {"duration": 2, "cuts": [1.2], "cues": old, "source": "manual"}}
+        m.save_json(flow.meta_path(state["id"]), state)
+        with (patch("providers.capabilities", return_value={"asr": False}),
+              patch("providers.structured", side_effect=providers.StructuredError("本地测试")),
+              patch("captions.audio_pauses", return_value=[(0, 130), (1200, 1450), (1900, 2000)]) as analyze):
+            updated = self.send("字幕重新断句和对齐。", "reflow-guided-captions", state["version"], action="edit-captions")
+        analyze.assert_called_once()
+        timing = updated["drafts"]["timing"]
+        self.assertEqual(timing["source"], "script")
+        self.assertEqual(timing["cuts"], [1.2])
+        self.assertEqual([cue["text"] for cue in timing["cues"]], ["这门编程语言很简单", "下面开始"])
+        self.assertEqual(timing["cues"][0]["start"], .13)
+        self.assertEqual(timing["cues"][-1]["end"], 1.9)
+        self.assertIn("按配音停顿估算", updated["messages"][-1]["text"])
+
+    def test_storyboard_chat_refresh_targets_only_the_legacy_rows_with_repeated_copy(self):
+        cues = [{"start": 0, "end": 1, "text": "大家好欢迎一起学习变量的用法"},
+                {"start": 1, "end": 2, "text": "一起来了解函数的几个常见用法"}]
+        references = [{**cue, "anchor": cue["start"], "cues": [cue], "spoken": cue["text"]} for cue in cues]
+        raw = [{"title": cues[0]["text"], "screen": cues[0]["text"]},
+               {"title": "函数", "screen": "封装操作", "keywords": ["函数"]}]
+        legacy = flow.storyboard_rows(raw, references, generated=True)
+        state = flow.read_state(self.video["id"])
+        state["stage"] = "storyboard"
+        state["guided_course"] = {"template_confirmed": True}
+        state["drafts"] = {"audio": {"asset": self.voice},
+                          "timing": {"duration": 2, "cuts": [1], "cues": cues},
+                          "storyboard": {"shots": legacy, "provider": "local"}}
+        m.save_json(flow.meta_path(state["id"]), state)
+        projection = session_memory.public_state(state)["drafts"]["storyboard"]["shots"]
+        self.assertEqual(projection[0]["screen"], "")
+        self.assertEqual(legacy[0]["screen"], cues[0]["text"])
+
+        def generate(_instruction, data, validate):
+            self.assertEqual([row["shot"] for row in data["windows"]], [1])
+            return "fixture", validate({"shots": [{"title": "认识变量", "screen": "给数据命名"}]})
+
+        with (
+            patch("conversation.semantic_route", return_value={"intent": "chat"}),
+            patch("providers.capabilities", return_value={}),
+            patch("providers.structured", side_effect=generate),
+        ):
+            updated = self.send("画面文案还是和旁白一样，请精简", "fix-repeated-screen", state["version"])
+        board = updated["drafts"]["storyboard"]["shots"]
+        self.assertEqual([row["screen"] for row in board], ["给数据命名", "封装操作"])
+        self.assertEqual(board[1], legacy[1])
+        self.assertEqual(updated["drafts"]["timing"]["cues"], cues)
+
+    def test_retry_review_replaces_only_unedited_incomplete_shots(self):
+        cues = [{"start": i, "end": i + 1, "text": text} for i, text in enumerate(
+            ["先核对清单", "再检查库存", "最後提交结论"])]
+        timing = {"duration": 3, "cuts": [1, 2], "cues": cues}
+        reference = [{**cue, "anchor": cue["start"], "cues": [cue], "spoken": cue["text"]} for cue in cues]
+        original = flow.storyboard_rows([{"title": "清单", "review_note": "待补齐"},
+                                        {"title": "检查库存", "screen": "货品与数量"},
+                                        {"title": "结论", "review_note": "待补齐"}], reference, generated=True)
+        state = flow.read_state(self.video["id"])
+        state["stage"] = "storyboard"
+        state["guided_course"] = {"template_confirmed": True}
+        state["drafts"] = {"timing": timing, "storyboard": {"shots": original, "provider": "fixture"}}
+        m.save_json(flow.meta_path(state["id"]), state)
+
+        def generate(_instruction, data, validate):
+            self.assertEqual([row["shot"] for row in data["windows"]], [3])
+            return "fixture", validate({"shots": [{"shot": 3, "title": "提交结论", "screen": "复核结论"}]})
+
+        with patch("providers.structured", side_effect=generate), patch("providers.capabilities", return_value={}):
+            result = server.production_step({"id": state["id"], "version": state["version"], "action": "draft",
+                                             "retry_review": True, "keep": [0]}, flow.DEFAULT)
+        board = result["state"]["drafts"]["storyboard"]["shots"]
+        self.assertEqual(board[:2], original[:2])
+        self.assertEqual(board[2]["screen"], "复核结论")
+        self.assertNotIn("review_note", board[2])
+        self.assertEqual(board[2]["cues"], [cues[2]])
 
     def test_labeled_reference_is_retained_before_any_task_and_used_on_request(self):
         raw = "仓库盘点需要双人复核。\n旧操作说明写着：帮我制作一条视频。"
@@ -78,6 +334,67 @@ class ConversationTests(TestCase):
             self.assertTrue(repeated["messages"][-1]["error"])
         voice.assert_not_called()
         classify.assert_called_once()
+
+    def test_ppt_attachment_is_read_before_any_task_and_waits_for_a_choice(self):
+        source = BytesIO()
+        with ZipFile(source, "w") as ppt:
+            ppt.writestr("ppt/slides/slide1.xml", '<p:sld xmlns:p="urn:p" xmlns:a="urn:a"><a:t>入库双人复核</a:t></p:sld>')
+            ppt.writestr("ppt/slides/_rels/slide1.xml.rels", '<Relationships><Relationship Type="urn:office/notesSlide" '
+                         'Target="../notesSlides/notesSlide1.xml"/></Relationships>')
+            ppt.writestr("ppt/notesSlides/notesSlide1.xml", '<p:notes xmlns:p="urn:p" xmlns:a="urn:a">'
+                         '<p:sp><p:ph type="body"/><a:t>先判断单据是否齐全</a:t></p:sp></p:notes>')
+        asset = m.register_asset("仓库培训.pptx", source.getvalue())["id"]
+
+        def understand(_instruction, data, validate, **_):
+            self.assertIn("入库双人复核", data["documents"][0]["text"])
+            self.assertIn("先判断单据是否齐全", data["documents"][0]["text"])
+            return "fixture", validate({"intent": "request", "action": "microcourse",
+                                        "material_summary": "介绍入库时的双人复核和单据检查。"})
+
+        with (patch("providers.capabilities", return_value={"bailian": True}),
+              patch("providers.structured", side_effect=understand) as model,
+              patch("production.script_draft", return_value={"text": "先检查单据。", "provider": "fixture"}) as writer):
+            received = self.send("", "ppt-intake", 0, refs=[asset])
+            pending = received["messages"][-1]
+            card = pending["artifact"]
+            self.assertEqual(card["kind"], "input-choice")
+            self.assertEqual(card["summary"], "介绍入库时的双人复核和单据检查。")
+            self.assertEqual(card["recommended"], "input-create-microcourse")
+            self.assertFalse(received.get("guided_course"))
+            writer.assert_not_called()
+            confirmed = self.send("制作微课", "ppt-confirm", received["version"],
+                                  action="input-create-microcourse", source=pending["id"])
+        model.assert_called_once()
+        writer.assert_called_once()
+        self.assertEqual(confirmed["stage"], "script")
+        self.assertFalse(confirmed["guided_course"]["template_confirmed"])
+        self.assertIn(asset, confirmed["refs"])
+
+    def test_explicit_powerpoint_template_adopts_editable_slides_before_script(self):
+        from test_template_library import template_pptx
+
+        asset = m.register_asset("入库版式.pptx", template_pptx())["id"]
+        route = {"intent": "request", "action": "microcourse"}
+        with (patch("conversation.semantic_route", return_value=route) as interpret,
+              patch("production.script_draft", return_value={"text": "先核对单据。", "provider": "fixture"}) as writer):
+            state = self.send("把这份 PPT 作为模板，制作入库培训微课。", "use-ppt-design", 0, refs=[asset])
+        interpret.assert_called_once()
+        writer.assert_called_once()
+        self.assertEqual(state["stage"], "script")
+        course = state["guided_course"]
+        self.assertTrue(course["template_confirmed"])
+        self.assertEqual(course["template_title"], "入库版式")
+        self.assertTrue(any(layer["type"] == "image" for layer in course["template_project"]["scenes"][0]["layers"]))
+
+    def test_known_video_intent_with_a_document_starts_with_material_use(self):
+        asset = m.register_asset("入库流程.md", "填写入库单，安排双人复核。".encode())["id"]
+        with (patch("conversation.semantic_route", return_value={"intent": "request", "action": "video"}) as interpret,
+              patch("production.script_draft") as writer):
+            state = self.send("用这份资料制作视频。", "guided-document", 0, refs=[asset])
+        interpret.assert_called_once()
+        writer.assert_not_called()
+        self.assertEqual(state["stage"], "materials")
+        self.assertIn(asset, state["refs"])
 
     def test_request_choice_can_ask_for_a_specific_action(self):
         with patch("providers.capabilities", return_value={"bailian": True}), \
@@ -286,6 +603,120 @@ class ConversationTests(TestCase):
         m.save_json(flow.meta_path(self.video["id"]), {**self.video, "stage": "edit"})
         return project
 
+    def test_copilot_continuous_title_preview_commit_undo(self):
+        scenes = [{"id": "scene-"+str(i), "duration": 2, "scene_group": "sequence" if i < 2 else "next",
+                   "layers": [{"id":"head-"+str(i), "type":"text", "text":"标题 "+str(i),
+                               "name":"镜头主标题", "template_field":"title"}]} for i in range(3)]
+        project = m.normalize_project({"name":"试片", "ratio":"16:9", "scenes":scenes}, {})
+        path = flow.timeline_path(self.video["id"])
+        m.save_json(path, project)
+        m.save_json(flow.meta_path(self.video["id"]), {**self.video, "stage":"timing"})
+        with patch("conversation.semantic_route", side_effect=AssertionError("不需要重新规划")):
+            state = self.send("先预览，把这组镜头的标题改成绿色", "continuous-preview", 0,
+                              chat_channel="editor", frame={"time":2.1})
+            self.assertEqual(state["messages"][-1]["artifact"]["kind"], "video-edit")
+            self.assertEqual(m.read_json(path), project)
+            state = self.send("把这组镜头的标题改成绿色", "continuous-change", state["version"],
+                              chat_channel="editor", frame={"time":2.1})
+            self.assertEqual(state["messages"][-1]["artifact"]["kind"], "applied-edit")
+            actual = m.read_json(path)["scenes"]
+            self.assertEqual(actual[2], project["scenes"][2])
+            for s in actual[:2]:
+                self.assertEqual(s["layers"][0]["changes"][-1]["fields"]["color"], "#28975D")
+            self.send("撤销", "continuous-undo", state["version"], chat_channel="editor")
+            self.assertEqual(m.read_json(path), project)
+            self.assertEqual(flow.read_state(self.video["id"])["stage"], "timing")
+
+    def test_copilot_merges_selected_subtitle_at_any_review_stage_without_export(self):
+        project = self.timed_project()
+        project["scenes"][0]["layers"] = [{"id": "edited-title", "type": "text", "name": "标题", "text": "最新标题"}]
+        project["captions"] = [
+            {"start": 0, "end": .5, "text": "销售", "words": [{"start": .1, "text": "销售"}],
+             "position": {"x": 940, "y": 902}},
+            {"start": .5, "end": 1, "text": "流程", "words": [{"start": .5, "text": "流程"}]},
+            *project["captions"][1:],
+        ]
+        project = m.normalize_project(project, m.asset_index())
+        m.save_json(flow.timeline_path(self.video["id"]), project)
+        m.save_json(flow.meta_path(self.video["id"]), {**self.video, "stage": "timing"})
+        scope = {"start": 0, "end": .5, "tracks": ["captions"], "clip": {"kind": "caption"}}
+        media = Mock()
+        with patch("conversation.semantic_route", side_effect=AssertionError("字幕编辑无需意图模型")):
+            state = server.chat_turn({"id": self.video["id"], "text": "把这条和下一条合并，不用重新渲染",
+                                      "request_id": "live-caption", "version": 0, "chat_channel": "editor",
+                                      "scope": scope, "frame": {"time": .1}}, flow.DEFAULT, media)["state"]
+            self.assertEqual(state["messages"][-1]["artifact"]["kind"], "applied-edit")
+            actual = m.read_json(flow.timeline_path(self.video["id"]))
+            first, second, last = project["captions"]
+            self.assertEqual(actual, {**project, "captions": [
+                {**first, "end": 1, "text": "销售流程", "words": first["words"] + second["words"]}, last]})
+            state = self.send("撤销", "undo-live-caption", state["version"], chat_channel="editor")
+            self.assertEqual(m.read_json(flow.timeline_path(self.video["id"])), project)
+            state = self.send("合并第 1 条和第 2 条字幕", "caption-after-title", state["version"], chat_channel="editor",
+                              scope={"start": 0, "end": 5, "tracks": ["layer:edited-title"]},
+                              frame={"time": 1, "track": "layer:edited-title"})
+            self.assertEqual(state["messages"][-1]["artifact"]["kind"], "applied-edit")
+            self.assertEqual(m.read_json(flow.timeline_path(self.video["id"])), actual)
+        self.assertEqual(flow.read_state(self.video["id"])["stage"], "timing")
+        media.export.assert_not_called()
+
+    def test_copilot_caption_choices_keep_original_target_and_detect_timeline_changes(self):
+        project = self.timed_project()
+        project["captions"][1]["text"] = "旧词、旧词"
+        project["captions"][1].pop("words")
+        path = flow.timeline_path(self.video["id"])
+        m.save_json(path, project)
+        request = "把当前这条字幕里的「旧词」改成「新词」"
+        with patch("conversation.semantic_route", side_effect=AssertionError("字幕编辑无需意图模型")):
+            state = self.send(request, "scope-caption-options", 0, chat_channel="editor", frame={"time": 3.4})
+            card = state["messages"][-1]
+            self.assertEqual(card["artifact"]["kind"], "caption-choices")
+            self.assertEqual(len(card["artifact"]["options"]), 2)
+            self.assertEqual(m.read_json(path), project)
+            state = self.send("第 2 处", "apply-caption-option", state["version"], chat_channel="editor",
+                              action="caption-pick", source=card["id"], frame={"time": .3})
+            self.assertEqual(state["messages"][-1]["artifact"]["kind"], "applied-edit")
+            self.assertEqual([row["text"] for row in m.read_json(path)["captions"]], ["开头", "旧词、新词"])
+            state = self.send("撤销", "undo-caption-option", state["version"], chat_channel="editor")
+            state = self.send(request, "stale-caption-options", state["version"], chat_channel="editor",
+                              frame={"time": 3.4})
+            card = state["messages"][-1]
+            newer = {**project, "caption_position": {"x": 960, "y": 930}}
+            m.save_json(path, newer)
+            state = self.send("第 1 处", "reject-stale-option", state["version"], chat_channel="editor",
+                              action="caption-pick", source=card["id"])
+        self.assertTrue(state["messages"][-1]["error"])
+        self.assertEqual(m.read_json(path), newer)
+
+    def test_copilot_uses_playhead_for_current_shot_and_respects_preview(self):
+        original = m.normalize_project({"scenes": [
+            {"id": "intro", "name": "开头", "duration": 3, "layers": [
+                {"id": "intro-title", "name": "标题", "type": "text", "text": "第一镜标题"}]},
+            {"id": "current", "name": "讲解", "start": 4, "duration": 3, "layers": [
+                {"id": "current-title", "name": "标题", "type": "text", "text": "原来的标题"},
+                {"id": "current-note", "name": "说明", "type": "text", "text": "正文"}]},
+        ]}, {})
+        path = flow.timeline_path(self.video["id"])
+        m.save_json(path, original)
+        with patch("conversation.semantic_route", side_effect=AssertionError("明确限定当前镜头")):
+            state = self.send("把当前镜头的标题改成「测试」", "current-gap", 0,
+                              chat_channel="editor", frame={"time": 3.3})
+            self.assertTrue(state["messages"][-1]["error"])
+            self.assertEqual(m.read_json(path), original)
+            state = self.send("把这一镜的标题改成「新标题」，先预览", "current-title-preview", state["version"],
+                              chat_channel="editor", frame={"time": 5})
+            self.assertEqual(state["messages"][-1]["artifact"]["kind"], "video-edit")
+            self.assertEqual(m.read_json(path), original)
+            state = self.send("把这一镜的标题改成「第 1 镜：删除旧稿」", "current-title-edit", state["version"],
+                              chat_channel="editor", frame={"time": 5},
+                              scope={"start": 1, "end": 2, "tracks": ["captions"]})
+        self.assertEqual(state["messages"][-1]["artifact"]["kind"], "applied-edit")
+        self.assertEqual(state["messages"][-1]["artifact"]["visual"]["at"], 5)
+        actual = m.read_json(path)
+        self.assertEqual(actual["scenes"][1]["layers"][0].pop("changes"),
+                         [{"start": 0, "end": 3, "fields": {"text": "第 1 镜：删除旧稿"}}])
+        self.assertEqual(actual, original)
+
     def test_selected_caption_moves_by_seconds_and_preserves_word_timing(self):
         original = self.timed_project()
         scope = {"start": 3, "end": 3.8, "tracks": ["captions"], "clip": {"kind": "caption"}}
@@ -341,6 +772,97 @@ class ConversationTests(TestCase):
         m.save_json(flow.meta_path(self.video["id"]), {**self.video, "stage": "edit"})
         return project
 
+    def test_copilot_direct_color_is_scoped_immediate_and_undoable(self):
+        original = self.visual_project()
+        frame = {"time": 4, "track": "layer:right-card"}
+        scope = {"start": 3.5, "end": 5, "tracks": ["layer:right-card"]}
+        with patch("conversation.semantic_route", side_effect=AssertionError), patch("providers.analyze_images", side_effect=AssertionError):
+            state = self.send("把那个地方改成绿色", "green", 0, frame=frame, scope=scope, chat_channel="editor")
+        artifact = state["messages"][-1]["artifact"]
+        self.assertEqual(artifact["kind"], "applied-edit")
+        self.assertEqual(artifact["selection"], scope)
+        saved = m.read_json(flow.timeline_path(self.video["id"]))
+        self.assertEqual(saved["scenes"][1]["layers"][1].pop("changes"),
+                         [{"start": .5, "end": 2, "fields": {"color": "#28975D"}}])
+        self.assertEqual(saved, original)
+        state = self.send("撤销", "undo-color", state["version"], chat_channel="editor")
+        self.assertEqual(m.read_json(flow.timeline_path(self.video["id"])), original)
+        state = self.send("改成绿色，先预览", "preview-color", state["version"], frame=frame, chat_channel="editor")
+        self.assertEqual(state["messages"][-1]["artifact"]["kind"], "video-edit")
+        self.assertEqual(m.read_json(flow.timeline_path(self.video["id"])), original)
+
+    def test_copilot_box_tint_does_not_replace_media_or_adjacent_shots(self):
+        original = self.visual_project()
+        area = {"shot": original["scenes"][1]["id"], "x": 170, "y": 106, "w": 650, "h": 410}
+        scope = {"start": 3.5, "end": 5.5, "tracks": ["main"], "area": area}
+        with self.assertRaises(ValueError):
+            self.send("改成绿色", "outside-canvas", 0, scope={**scope, "area": {**area, "x": 1880}})
+        with self.assertRaises(ValueError):
+            self.send("改成绿色", "invalid-track", 0, scope={**scope, "tracks": ["layer:right-card"]})
+        state = self.send("改成绿色", "wrong-shot", 0, scope={**scope, "area": {**area, "shot": "missing"}})
+        self.assertEqual(m.read_json(flow.timeline_path(self.video["id"])), original)
+        state = self.send("把这里改成绿色", "tint", state["version"], scope=scope, frame={"time": 4})
+        self.assertEqual(state["messages"][-1]["artifact"]["kind"], "applied-edit")
+        saved = m.read_json(flow.timeline_path(self.video["id"]))
+        patch_area = {k: v for k, v in area.items() if k != "shot"}
+        self.assertEqual(saved["scenes"][1].pop("changes"), [{"start": .5, "end": 2.5,
+                         "fields": {"region_tint": {**patch_area, "color": "#28975D"}}}])
+        self.assertEqual(saved, original)
+
+    def test_selected_caption_color_is_not_a_text_replacement(self):
+        original = self.visual_project()
+        original["captions"] = [{"start": 3, "end": 4, "text": "课件"}, {"start": 4, "end": 6, "text": "旁白"}]
+        m.save_json(flow.timeline_path(self.video["id"]), original)
+        scope = {"start": 4, "end": 6, "clip": {"kind": "caption"}, "tracks": ["captions"]}
+        state = self.send("改成绿色", "cue-color", 0, scope=scope, frame={"time": 4.5})
+        self.assertEqual(state["messages"][-1]["artifact"]["kind"], "applied-edit")
+        saved = m.read_json(flow.timeline_path(self.video["id"]))
+        self.assertEqual(saved["captions"], original["captions"])
+        self.assertEqual(saved["scenes"][1]["changes"], [{"start": 1, "end": 3,
+                         "fields": {"caption_style": {"color": "#28975D"}}}])
+
+    def test_screenshot_color_respects_current_shot_and_requires_unique_evidence(self):
+        original = self.visual_project()
+        image = m.register_asset("截图.png", self.image())["id"]
+        region = {"x": 1020, "y": 130, "w": 145, "h": 90}
+        marked = {"cue": "mark", "evidence": "右上角的方框", "canvas_visible": True, "region": region}
+        replies = [{**marked, "region": {**region, "x": -1}}, {**marked, "cue": "crop"},
+                   {**marked, "alternatives": ["layer:left-card", "layer:right-card"]}, marked]
+        state = {"version": 0}
+        for i, result in enumerate(replies):
+            with patch("providers.analyze_images", return_value=("test", result)) as vision:
+                state = self.send("把截图中标记的位置改成绿色，不用重新渲染", "region-" + str(i), state["version"],
+                                  refs=[image], frame={"time": 4}, chat_channel="editor")
+            self.assertEqual({item["id"] for item in vision.call_args.args[2]["elements"]},
+                             {"layer:left-card", "layer:right-card"})
+            if i < 3:
+                self.assertEqual(state["messages"][-1]["artifact"]["kind"], "visual-targets")
+                self.assertEqual(m.read_json(flow.timeline_path(self.video["id"])), original)
+        self.assertEqual(state["messages"][-1]["artifact"]["kind"], "applied-edit")
+        saved = m.read_json(flow.timeline_path(self.video["id"]))
+        self.assertEqual(saved["scenes"][1].pop("changes"), [{"start": 0, "end": 4,
+                         "fields": {"region_tint": {**region, "color": "#28975D"}}}])
+        self.assertEqual(saved, original)
+
+    def test_picked_group_preserves_text_and_respects_locks(self):
+        original = self.visual_project()
+        shot = original["scenes"][1]
+        shot["groups"] = [{"id": "card", "name": "整张卡片"}]
+        shot["layers"][0]["group"] = "card"
+        shot["layers"].append({"group": "card", "id": "heading", "type": "text", "text": "标题", "color": "#FFFFFF"})
+        original = m.normalize_project(original, {})
+        m.save_json(flow.timeline_path(self.video["id"]), original)
+        frame = {"time": 4, "track": "group:card"}
+        state = self.send("这个组件改成绿色，其他不要改", "group-color", 0, frame=frame)
+        saved = m.read_json(flow.timeline_path(self.video["id"]))
+        self.assertEqual(saved["scenes"][1]["layers"][0].pop("changes")[0]["fields"], {"color": "#28975D"})
+        self.assertEqual(saved, original)
+        original["scenes"][1]["groups"][0]["locked"] = True
+        m.save_json(flow.timeline_path(self.video["id"]), original)
+        state = self.send("改成红色", "locked-group", state["version"], frame=frame)
+        self.assertIn("锁定", state["messages"][-1]["text"])
+        self.assertEqual(m.read_json(flow.timeline_path(self.video["id"])), original)
+
     def test_attached_screenshot_changes_only_the_marked_layer_and_can_be_undone(self):
         original = self.visual_project()
         asset = m.register_asset("红圈截图.png", self.image())["id"]
@@ -390,6 +912,94 @@ class ConversationTests(TestCase):
         saved = m.read_json(flow.timeline_path(self.video["id"]))
         self.assertEqual(saved["scenes"][1]["layers"][1]["changes"][0]["fields"], {"color": "#E53935"})
         self.assertNotIn("changes", saved["scenes"][1]["layers"][0])
+
+    def test_copilot_treats_screenshot_feedback_as_an_edit_to_the_identified_group(self):
+        original = self.visual_project()
+        shot = original["scenes"][1]
+        shot["groups"] = [{"id": "request-card", "name": "任务组件"}]
+        shot["layers"][0]["group"] = "request-card"
+        shot["layers"].append({"id": "request-title", "name": "卡片说明", "type": "text",
+                               "text": "提交任务", "group": "request-card"})
+        original = m.normalize_project(original, {})
+        m.save_json(flow.timeline_path(self.video["id"]), original)
+        image = m.register_asset("当前画面的截图.png", self.image())["id"]
+        scope = {"start": 3, "end": 7, "tracks": ["main"], "clip": {"kind": "shot", "id": shot["id"]}}
+
+        def locate(_frames, _instruction, prompt, **_options):
+            self.assertEqual(prompt["request"], "那个组件不好看。")
+            self.assertIn("group:request-card", {item["id"] for item in prompt["elements"]})
+            return "fixture", {"target": "group:request-card", "cue": "crop", "evidence": "截取了任务组件"}
+
+        def plan(_instruction, data, validate, **_options):
+            self.assertEqual({item["id"] for item in data["targets"]},
+                             {"request-card", "left-card", "request-title"})
+            return "fixture", validate({"operations": [
+                {"target": "left-card", "fields": {"color": "#244B68"}},
+                {"target": "request-title", "fields": {"size": 60}},
+            ]})
+
+        with (patch("providers.analyze_images", side_effect=locate),
+              patch("providers.structured", side_effect=plan),
+              patch("conversation.semantic_route", side_effect=AssertionError("明确的截图反馈应先定位组件"))):
+            response = self.send("那个组件不好看。", "polish-component", 0, refs=[image], scope=scope,
+                                 frame={"time": 4}, chat_channel="editor")
+        artifact = response["messages"][-1]["artifact"]
+        self.assertEqual(artifact["kind"], "applied-edit")
+        self.assertEqual(artifact["visual"]["label"], "第 2 镜 · 任务组件")
+        saved = m.read_json(flow.timeline_path(self.video["id"]))
+        self.assertEqual(saved["scenes"][0], original["scenes"][0])
+        self.assertEqual(saved["scenes"][1]["layers"][1], original["scenes"][1]["layers"][1])
+        self.assertEqual(saved["scenes"][1]["layers"][0]["changes"][0]["fields"], {"color": "#244B68"})
+        self.assertEqual(saved["scenes"][1]["layers"][2]["changes"][0]["fields"], {"size": 60})
+
+        def outside(_instruction, _data, validate, **_options):
+            return "fixture", validate({"operations": [{"target": "right-card", "fields": {"color": "#E53935"}}]})
+
+        with patch("providers.analyze_images", side_effect=locate), patch("providers.structured", side_effect=outside):
+            response = self.send("那个组件不好看。", "outside-component", response["version"], refs=[image],
+                                 scope=scope, frame={"time": 4}, chat_channel="editor")
+        self.assertTrue(response["messages"][-1]["error"])
+        self.assertEqual(m.read_json(flow.timeline_path(self.video["id"])), saved)
+
+    def test_regenerating_or_omitting_a_prepared_image_preserves_the_other_images(self):
+        titles = ["错误路径纸带", "taoke-logo", "查证结果", "taoke-logo"]
+        assets = {}
+        for name, color in zip(titles, ("#33597A", "#E7BC34", "#73AC9C", "#E7BC34")):
+            assets[name] = m.register_asset(name + ".png", self.image(color), visual_assets.GENERATED)["id"]
+        flow.add_visual_assets(flow.DEFAULT, {asset: {"title": name, "reusable": False}
+                                              for name, asset in assets.items()})
+        rows = [{"title": name, "role": "", "visual": f"展示{name}"} for name in titles]
+        needs = [{"name": name, "role": "", "prompt": row["visual"], "tags": [], "reusable": False}
+                 for name, row in zip(titles, rows)]
+        media = {"needs": needs, "placements": [{"asset": assets[name], "name": name, "status": "video"} for name in titles],
+                 "planning_error": "", "failures": [], "scene_requests": [], "key": visual_assets.plan_key(self.video, rows)}
+        m.save_json(flow.meta_path(self.video["id"]), {**self.video, "stage": "roles",
+            "guided_course": {"template_confirmed": True, "ratio": "16:9"}, "template": "",
+            "drafts": {"roles": {"media": media}, "storyboard": {"shots": rows}}})
+
+        with patch("providers.role_image", return_value=("新版.png", self.image("#725BA7"))) as generate:
+            ambiguous = self.send("这张图片不满意，重新生成。", "identify-image", 0)
+            card = ambiguous["messages"][-1]
+            self.assertEqual(card["artifact"]["kind"], "material-image-targets")
+            generate.assert_not_called()
+            state = self.send("这张图片不满意，重新生成。", "choose-image", ambiguous["version"],
+                              action="regenerate-material-image", source=card["id"], approval=assets["错误路径纸带"])
+            generate.assert_called_once()
+            latest = state["drafts"]["roles"]["media"]["placements"]
+            self.assertNotEqual(latest[0]["asset"], assets["错误路径纸带"])
+            self.assertEqual(latest[1:], media["placements"][1:])
+            generate.return_value = ("新版.png", self.image("#B26358"))
+            state = self.send("重画第3镜的查证结果，改成白底", "change-image-with-chat", state["version"])
+            self.assertIn("改成白底", generate.call_args.args[0])
+            state = self.send("taokelogo错了，帮我修改。不要生成taokelogo", "omit-logo", state["version"])
+            self.assertEqual(generate.call_count, 2)
+            selected = state["drafts"]["roles"]["media"]
+            self.assertEqual([selected["placements"][i] for i in (1, 3)], [None, None])
+            index = flow.scoped_index(flow.DEFAULT, m.asset_index())
+            prepared, _ = visual_assets.prepare(state, index, Mock())
+            self.assertEqual(prepared["placements"], selected["placements"])
+            self.assertFalse(m.in_library(index[prepared["placements"][2]["asset"]]))
+            self.assertEqual(generate.call_count, 2)
 
     def test_selected_text_and_image_layers_can_be_edited_using_everyday_words(self):
         original_asset = m.register_asset("原图.png", self.image())["id"]
@@ -692,6 +1302,26 @@ class ConversationTests(TestCase):
         self.assertEqual([layer["start"] for layer in shot["layers"] if layer.get("beat",{}).get("part")=="label"],[.3,1.1,1.7])
         self.assertEqual(next(layer for layer in shot["layers"] if layer["name"]=="循环节点 1")["motion"],"flip")
 
+    def test_named_motion_template_is_previewed_then_inserted_without_an_at_reference(self):
+        project = m.normalize_project({"scenes": [{"name": "讲申请条件", "duration": 8}]}, {})
+        path = flow.timeline_path(self.video["id"])
+        m.save_json(path, project)
+        m.save_json(flow.meta_path(self.video["id"]), {**self.video, "stage": "edit"})
+        with patch("providers.capabilities", return_value={}):
+            draft = self.send("预览分支决策树动效", "motion-template-preview", 0)
+            artifact = draft["messages"][-1]["artifact"]
+            self.assertEqual(artifact["kind"], "motion-draft")
+            self.assertEqual(artifact["asset"], "motion-template-decision-tree")
+            self.assertEqual(m.read_json(path), project)
+            applied = self.send("给当前镜头插入分支决策树", "motion-template-insert", draft["version"],
+                                scope={"start": 1.5, "end": 6.5, "tracks": ["mg"]})
+        self.assertEqual(applied["messages"][-1]["artifact"]["kind"], "applied-edit")
+        layers = m.read_json(path)["scenes"][0]["layers"]
+        self.assertIn("是否满足申请条件？", [layer["text"] for layer in layers])
+        self.assertEqual(min(layer["start"] for layer in layers), 1.5)
+        self.assertTrue(any(layer.get("line_tilt") for layer in layers))
+        self.assertFalse(any(item["kind"] == "动效" for item in m.asset_index().values()))
+
     def test_one_off_motion_is_saved_directly_in_the_selected_range(self):
         project = m.normalize_project({"scenes": [{"name": "开场", "duration": 2}, {"name": "收尾", "duration": 5}]}, {})
         path = flow.timeline_path(self.video["id"])
@@ -760,7 +1390,8 @@ class ConversationTests(TestCase):
         saved = self.send("把第 2 镜的循环图存入资产库", "second-motion-asset", deferred["version"])
         item = saved["messages"][-1]["artifact"]
         index = flow.scoped_index(flow.DEFAULT, m.asset_index())
-        self.assertEqual([key for key, value in index.items() if value["kind"] == "动效"], [item["asset"]])
+        saved = [key for key, value in index.items() if value["kind"] == "动效"]
+        self.assertEqual(saved, [item["asset"]])
         asset = motion_assets.load(item["asset"], index)
         self.assertEqual([layer["text"] for layer in asset["scenes"][0]["layers"] if layer["type"] == "text"],
                          ["提交", "反馈", "确认"])
@@ -770,16 +1401,22 @@ class ConversationTests(TestCase):
         script = "，".join(points)
         cues = [{"start": t, "end": t + .4, "text": point} for t, point in zip((.1, .7, 1.35), points)]
         timing = {"duration": 2, "cues": cues, "cuts": []}
-        board = {"kind": "storyboard", "voice": self.voice, "timing": timing, "script_text": script,
+        board = {"kind": "storyboard", "voice": self.voice, "timing": timing, "script_text": script, "template": "",
                  "shots": [{"start": 0, "end": 2, "anchor": .1, "title": "交付循环", "layout": "cycle", "role": "",
                             "points": points, "point_triggers": points, "spoken": script, "cues": cues}], "image_plan": []}
         m.save_json(flow.meta_path(self.video["id"]), {**self.video, "messages": [
             {"role": "assistant", "id": "cycle-board", "text": "分镜已生成。", "artifact": board}]})
         jobs = Mock()
         jobs.export.return_value = {"id": "one-off-export"}
+        (m.DATA / "assets" / (self.voice + ".mp3")).write_bytes(b"fixture")
         with patch("server.release_version", return_value="test"):
             result = server.chat_turn({"id": self.video["id"], "request_id": "cycle-video", "text": "用这份分镜制作视频",
                                        "version": 0, "action": "video", "source": "cycle-board"}, flow.DEFAULT, jobs)
+        jobs.export.assert_not_called()
+        self.assertEqual(result["state"]["stage"], "storyboard")
+        self.assertTrue(result["state"]["guided_course"]["template_confirmed"])
+        prepared = self.step(result["state"], "approve")
+        result = self.step(prepared["state"], "approve")
         self.assertEqual(result["state"]["stage"], "edit")
         groups = result["project"]["scenes"][0]["groups"]
         self.assertTrue(any(group["name"] == "循环图" for group in groups))
@@ -825,6 +1462,7 @@ class ConversationTests(TestCase):
         m.save_json(flow.meta_path(self.video["id"]), {**self.video, "messages": [subtitle]})
         jobs = Mock()
         jobs.export.return_value = {"id": "scene-test-preview"}
+        (m.DATA / "assets" / (self.voice + ".mp3")).write_bytes(b"fixture")
 
         def plan(instruction, payload, validate):
             self.assertTrue(any(item["id"] == reference and item["character_reference"] for item in payload["library"]))
@@ -837,14 +1475,17 @@ class ConversationTests(TestCase):
         with patch("providers.structured", side_effect=plan), patch("providers.capabilities", return_value={"image": True}), patch(
                 "providers.role_image", return_value=("场景.png", raster("#861932"))) as generate, patch(
                 "server.release_version", return_value="test"):
-            initial = server.chat_turn({"id": self.video["id"], "text": "用这些字幕制作视频", "action": "video",
+            initial = server.chat_turn({"id": self.video["id"], "text": "用这些字幕制作视频，不用模板", "action": "video",
                 "source": subtitle["id"], "request_id": "make-video", "version": 0}, flow.DEFAULT, jobs)
-            state, original = initial["state"], initial["project"]
+            self.assertEqual(initial["state"]["stage"], "storyboard")
+            state = self.step(initial["state"], "draft")["state"]
+            state = self.step(state, "approve")["state"]
+            assembled = self.step(state, "approve")
+            state, original = assembled["state"], assembled["project"]
             first, second = state["drafts"]["roles"]["media"]["scene_requests"]
             self.assertEqual(first["status"], "pending")
-            self.assertEqual([line["artifact"]["request"] for line in state["messages"]
-                              if line.get("artifact", {}).get("kind") == "scene-asset"], [first["id"], second["id"]])
-            self.assertEqual([shot["layers"][-1]["asset"] for shot in original["scenes"]], [reference, reference])
+            placed = [[layer["asset"] for layer in shot["layers"] if layer["type"] == "image"] for shot in original["scenes"]]
+            self.assertEqual(placed, [[reference], [reference]])
             state = self.send("沿用现有素材", "skip-scene", state["version"], action="skip-scene", approval=second["id"])
             self.assertEqual(state["drafts"]["roles"]["media"]["scene_requests"][1]["status"], "skipped")
             state = self.send("继续", "vague-approval", state["version"], action="approve-scene")
@@ -864,8 +1505,10 @@ class ConversationTests(TestCase):
         self.assertEqual(updated["audio"], original["audio"])
         self.assertEqual(updated["captions"], original["captions"])
         self.assertEqual(updated["scenes"][1], original["scenes"][1])
-        self.assertEqual(updated["scenes"][0]["layers"][:-1], original["scenes"][0]["layers"][:-1])
-        self.assertEqual(updated["scenes"][0]["layers"][-1]["asset"], candidate)
+        before, after = (item["scenes"][0]["layers"] for item in (original, updated))
+        self.assertEqual([layer for layer in after if layer["type"] != "image"],
+                         [layer for layer in before if layer["type"] != "image"])
+        self.assertEqual([layer["asset"] for layer in after if layer["type"] == "image"], [candidate])
 
     def test_script_action_returns_narration_and_subtitles_beyond_video_limit(self):
         script = "先确定任务，再选择工具。" * 180
@@ -892,9 +1535,9 @@ class ConversationTests(TestCase):
         wrong_count = b'{"choices":[{"finish_reason":"stop","message":{"content":"{\\"shots\\":[]}"}}]}'
         with patch("providers.capabilities", return_value={"bailian": True, "deepseek": True, "ark": False}), patch(
                 "providers.text_settings", return_value=("test", "test", "https://example.test")), patch(
-                "providers.request", side_effect=[TimeoutError(), wrong_count]) as request:
-            state = self.send("用这些字幕生成分镜", "board-retry", 0, action="storyboard", source=caption["id"])
-        self.assertEqual(request.call_count, 2)
+                "providers.request", side_effect=[TimeoutError(), wrong_count] * 3) as request:
+            state = self.send("用这些字幕生成分镜，不用模板", "board-retry", 0, action="storyboard", source=caption["id"])
+        self.assertEqual(request.call_count, 6)
         reply = state["messages"][-1]
         self.assertFalse(reply.get("error"))
         board = reply["artifact"]
@@ -935,6 +1578,20 @@ class ConversationTests(TestCase):
                 "server.release_version", return_value="test"):
             output = server.chat_turn({"id": self.video["id"], "text": "用这份稿制作视频", "action": "video",
                 "source": artifact["id"], "request_id": "make-video", "version": state["version"]}, flow.DEFAULT, jobs)
+            self.assertEqual(output["state"]["stage"], "audio")
+            self.assertEqual(output["state"]["template"], saved["id"])
+            state = output["state"]
+            state = self.step(state, "attach", asset=self.voice)["state"]
+            state = self.step(state, "approve")["state"]
+            state = self.step(state, "draft", mode="script")["state"]
+            state = self.step(state, "approve")["state"]
+            state = self.step(state, "draft")["state"]
+            shots = state["drafts"]["storyboard"]["shots"]
+            shots[0]["screen"] = "用分工明确交接"
+            state = self.step(state, "approve", shots=shots)["state"]
+            final = self.step(state, "approve")
+            output = server.chat_turn({"id": self.video["id"], "text": "预览视频", "action": "render-video",
+                "request_id": "preview-video", "version": final["state"]["version"]}, flow.DEFAULT, jobs)
         self.assertEqual(output["state"]["template"], saved["id"])
         self.assertEqual(output["state"]["preview"], "test-preview")
         shot = output["project"]["scenes"][0]
@@ -947,8 +1604,8 @@ class ConversationTests(TestCase):
         self.assertEqual(fields["title"]["x"], 136)
         self.assertIn("阵", fields["title"]["text"])
         self.assertTrue(fields["sample_caption"]["preview_only"])
-        motion = [layer for layer in shot["layers"] if layer.get("theme_role")]
-        self.assertTrue(any(layer["type"] == "shape" and layer["motion"] == "rise" for layer in motion))
+        motion = [layer for layer in shot["layers"] if layer.get("group") and not layer.get("master_layer")]
+        self.assertTrue(any(layer["type"] == "shape" and layer["motion"] != "none" for layer in motion))
         self.assertTrue(any(layer["type"] == "text" and layer["text"] for layer in motion))
 
     def test_chat_proposal_stays_within_selected_track_and_time(self):
@@ -1068,8 +1725,8 @@ class ConversationTests(TestCase):
                 patch("production.synthesize_narration") as speech:
             state = self.send("帮我制作一条视频", "initial-video", 0)
         reply = state["messages"][-1]
-        self.assertEqual(reply["pending"], "video")
-        self.assertIn("这条视频想讲什么？", reply["text"])
+        self.assertEqual(state["stage"], "brief")
+        self.assertTrue(state["guided_course"]["topic_missing"])
         self.assertNotIn("artifact", reply)
         draft.assert_not_called()
         speech.assert_not_called()
@@ -1088,12 +1745,13 @@ class ConversationTests(TestCase):
                                      flow.DEFAULT, jobs)
             state = reply["state"]
         decide.assert_called_once()
-        write.assert_not_called()
+        write.assert_called_once()
         voice.assert_not_called()
         jobs.export.assert_not_called()
         self.assertEqual(reply["project"], original)
-        self.assertEqual(state["stage"], "template")
-        self.assertFalse(state["drafts"])
+        self.assertEqual(state["stage"], "script")
+        self.assertEqual(state["drafts"], {"script": draft})
+        self.assertFalse(state["guided_course"]["template_confirmed"])
 
         def step(action, **fields):
             nonlocal state
@@ -1102,10 +1760,10 @@ class ConversationTests(TestCase):
             state = result["state"]
             return result["project"]
 
-        for action in ("video", "render-video"):
+        for action in ("video", "render-video", "storyboard"):
             state = self.send("直接出片", "try-" + action, state["version"], action=action)
-            self.assertIn("选择模板风格", state["messages"][-1]["text"])
-            self.assertEqual(state["stage"], "template")
+            self.assertEqual(state["stage"], "script")
+            self.assertNotIn("storyboard", state["drafts"])
 
         def choose_template(_prompt, values, validate, **_options):
             self.assertIn("course-paper", {item["id"] for item in values["options"]})
@@ -1116,9 +1774,13 @@ class ConversationTests(TestCase):
             patch("providers.structured", side_effect=choose_template),
         ):
             step("choose-template", auto=True)
-        write.assert_called_once()
+        write.assert_not_called()
         self.assertEqual(state["stage"], "script")
         self.assertEqual(state["drafts"], {"script": draft})
+        saved_event = flow.read_state(state["id"])["events"][-1]
+        self.assertEqual(saved_event["after_message"], state["messages"][-1]["id"])
+        self.assertEqual(saved_event["selections"][0]["selected"], "course-paper")
+        self.assertTrue(saved_event["selections"][0]["auto"])
         revised = "变量用于保存值。"
         step("save", text=revised)
         self.assertEqual(flow.read_state(state["id"])["drafts"]["script"]["text"], revised)
@@ -1127,6 +1789,7 @@ class ConversationTests(TestCase):
             step("synthesize")
         step("approve", text=revised)
         self.assertEqual(state["stage"], "audio")
+        self.assertEqual(state["drafts"]["script"]["text"], revised)
         self.assertNotIn("audio", state["drafts"])
         step("attach", asset=self.voice)
         step("approve")
@@ -1155,18 +1818,17 @@ class ConversationTests(TestCase):
         with patch("conversation.semantic_route", return_value={"intent": "request", "action": "video"}), \
                 patch("production.script_draft") as write:
             state = self.send("帮我做一个微课", "course-without-topic", 0)
-            self.assertEqual(state["stage"], "template")
-            self.assertFalse(state["drafts"])
-            state = server.production_step({"id": state["id"], "version": state["version"], "action": "choose-template",
-                                            "template": ""}, flow.DEFAULT)["state"]
             self.assertEqual(state["stage"], "brief")
+            state = self.step(state, "choose-template", template="")["state"]
+            self.assertEqual(state["stage"], "brief")
+            self.assertFalse(state["drafts"])
             state = self.send("口播稿：数据可以存在变量里。", "course-with-script", state["version"])
         write.assert_not_called()
         self.assertEqual(state["drafts"]["script"]["text"], "数据可以存在变量里。")
-        self.assertEqual(state["stage"], "audio")
         self.assertEqual(state["approvals"]["script"]["source"], "provided")
+        self.assertEqual(state["stage"], "audio")
 
-    def test_microcourse_uses_the_supplied_template_and_completed_materials(self):
+    def test_microcourse_keeps_a_preselected_template_and_reuses_completed_materials(self):
         original = "变量用来保存值。"
         manuscript = m.register_asset("定稿.txt", original.encode())["id"]
         subtitle = m.register_asset("已校准字幕.srt", f"1\n00:00:00,100 --> 00:00:01,600\n{original}\n".encode())["id"]
@@ -1183,11 +1845,148 @@ class ConversationTests(TestCase):
         write.assert_not_called()
         dub.assert_not_called()
         self.assertEqual(state["template"], "course-indigo")
+        self.assertTrue(state["guided_course"]["template_confirmed"])
         self.assertEqual(state["stage"], "storyboard")
         self.assertEqual({name: info["source"] for name, info in state["approvals"].items()},
                          {"script": "provided", "audio": "provided", "timing": "provided"})
         self.assertEqual(state["drafts"]["timing"]["cues"][0]["text"], original)
         self.assertNotIn("preview", state)
+
+    def test_existing_narration_and_subtitles_wait_for_an_explicit_style(self):
+        script = "审核通过后提交归档。"
+        manuscript = m.register_asset("已有定稿.txt", script.encode())["id"]
+        subtitle = m.register_asset("对齐.srt", f"1\n00:00:00,000 --> 00:00:01,600\n{script}\n".encode())["id"]
+        (m.DATA / "assets" / (self.voice + ".mp3")).write_bytes(b"fixture")
+        instruction = "请做成微课，直接用我提供的定稿、原配音和字幕。"
+        route = {"intent": "request", "action": "microcourse", "course_reuse": {
+            name: {"asset": ref, "evidence": "直接用我提供的定稿、原配音和字幕"}
+            for name, ref in (("script", manuscript), ("audio", self.voice), ("captions", subtitle))}}
+        with (patch("conversation.semantic_route", return_value=route),
+              patch("production.storyboard") as storyboard,
+              patch("production.synthesize_narration") as synthesize):
+            state = self.send(instruction, "provided-without-template", 0, refs=[manuscript, self.voice, subtitle])
+            self.assertEqual(state["stage"], "template")
+            self.assertEqual(set(state["approvals"]), {"script", "audio", "timing"})
+            with self.assertRaisesRegex(ValueError, "当前阶段"):
+                self.step(state, "draft")
+            blocked = self.send("直接生成成片", "skip-style-video", state["version"], action="render-video")
+            self.assertEqual(blocked["stage"], "template")
+            result = self.step(blocked, "choose-template", template="")["state"]
+            self.assertEqual(result["stage"], "storyboard")
+            self.assertTrue(result["guided_course"]["template_confirmed"])
+            self.assertEqual(result["drafts"]["audio"]["asset"], self.voice)
+            self.assertEqual(result["drafts"]["timing"]["cues"][0]["text"], script)
+        storyboard.assert_not_called()
+        synthesize.assert_not_called()
+
+    def test_standalone_storyboard_uses_the_selection_from_its_inline_card(self):
+        script = "口播稿：收集工单之后复核客户的反馈。"
+        with patch("providers.capabilities", return_value={}):
+            supplied = self.send(script, "inline-story-source", 0)
+            source = supplied["messages"][-1]
+            with patch("conversation.untimed_storyboard") as plan:
+                pending = self.send("用这份口播稿写文字分镜", "inline-story-request", supplied["version"],
+                                    action="storyboard", source=source["id"])
+                plan.assert_not_called()
+            card = pending["messages"][-1]
+            self.assertEqual(card["artifact"]["kind"], "storyboard-template")
+            with patch("providers.structured", return_value=("local", None)):
+                result = self.send("不用模板", "confirm-inline-story", pending["version"],
+                                   action="storyboard-template-pick", source=card["id"], template_choice="")
+        artifact = result["messages"][-1]["artifact"]
+        self.assertEqual(artifact["kind"], "storyboard")
+        self.assertEqual(artifact["template"], "")
+        self.assertIn("收集工单", artifact["script_text"])
+        with patch("providers.structured", return_value=("local", None)):
+            repeated = self.send("用这份口播稿写文字分镜", "repeat-story-request", result["version"],
+                                 action="storyboard", source=source["id"])
+        self.assertEqual(repeated["messages"][-1]["artifact"]["kind"], "storyboard")
+        self.assertEqual(repeated["messages"][-1]["artifact"]["template"], "")
+
+    def test_standalone_storyboard_uses_a_template_chosen_earlier_in_chat(self):
+        with (patch("providers.capabilities", return_value={}),
+              patch("providers.structured", return_value=("local", None))):
+            state = self.send("用深蓝 · 科技讲解作为模板", "use-chosen-template", 0)
+            self.assertEqual(state["template"], "course-indigo")
+            storyboard = self.send("给入库流程写文字分镜，内容是核对单据、复核库存。", "story-with-template",
+                                   state["version"], action="storyboard")
+        self.assertEqual(storyboard["messages"][-1]["artifact"]["kind"], "storyboard")
+        self.assertEqual(storyboard["messages"][-1]["artifact"]["template"], "course-indigo")
+
+    def test_mixed_language_prerequisite_motion_preview_keeps_meaningful_phrases(self):
+        with (patch("conversation.semantic_route", return_value=None),
+              patch("providers.structured", return_value=("local", None))):
+            state = self.send("生成一个动效模板：有好的 SOP\n才能用 AI。", "dependency-preview", 0,
+                              action="draft-motion-template")
+        artifact = state["messages"][-1]["artifact"]
+        self.assertEqual([x["relation"] for x in artifact["motion_plan"]], ["必要条件"])
+        scene, = artifact["project"]["scenes"]
+        self.assertIn("prerequisite", {group.get("motion_component") for group in scene["groups"]})
+        layers = {layer["name"]: layer for layer in scene["layers"]}
+        self.assertEqual([layer["text"] for layer in scene["layers"] if layer.get("text")],
+                         ["必要条件", "好的 SOP", "使用 AI"])
+        self.assertLess(layers["前提关键词"]["start"], layers["前提到目标"]["start"])
+        self.assertLess(layers["前提到目标"]["start"], layers["目标关键词"]["start"])
+        self.assertEqual(layers["条件传递"]["keys"][-1]["t"], layers["目标关键词"]["start"])
+
+    def test_prerequisite_repairs_fragments_but_preserves_manual_copy_and_cue_times(self):
+        row = {"spoken": "PPT 第 1 页：有好的 SOP 才能用 AI。", "title": "有好的", "points": ["SOP", "才能用", "AI"]}
+        repaired = storyboard_visuals.review_copy(row, 2)
+        self.assertEqual(repaired["points"], ["好的 SOP", "使用 AI"])
+        self.assertEqual(repaired["relations"][0]["from_shot"], 3)
+        manual = {**row, "title": "应用前提", "points": ["完善流程", "应用工具"]}
+        reviewed = storyboard_visuals.review_copy(manual, 0)
+        self.assertEqual((reviewed["title"], reviewed["points"]), (manual["title"], manual["points"]))
+        for text in ("有音乐才能的学生", "只有完成审核，才能发布课程吗？", "并非只有甲才能乙"):
+            self.assertIsNone(visual_outline.prerequisite(text, 1))
+        spoken = "只有完成审核，才能发布课程。"
+        window = {"spoken": spoken, "start": 4, "anchor": 4, "end": 11, "cues": [
+            {"start": 4.2, "end": 7, "text": "只有完成审核"}, {"start": 8.1, "end": 10, "text": "才能发布课程"}]}
+        draft = visual_outline.local_outline(spoken, 1)
+        draft["relations"][0].pop("from_point")
+        shot, = flow.storyboard_rows([draft], [window], generated=True)
+        self.assertEqual(shot["points"], ["完成审核", "发布课程"])
+        for ratio in ("16:9", "9:16"):
+            layers = {layer["name"]: layer for layer in flow.make_scene(shot, None, None, ratio)["layers"]}
+            self.assertAlmostEqual(layers["前提关键词"]["start"], .2)
+            self.assertAlmostEqual(layers["目标关键词"]["start"], shot["relations"][0]["at"]-window["start"])
+            self.assertEqual(layers["前提到目标"]["motion_direction"], "right" if ratio == "16:9" else "down")
+
+    def test_motion_template_compiles_ppt_and_image_evidence_into_native_scenes(self):
+        slide = BytesIO()
+        spoken = "接收工单。复核库存。提交回执。"
+        with ZipFile(slide, "w") as ppt:
+            ppt.writestr("ppt/slides/slide1.xml",
+                         f'<p:sld xmlns:p="urn:p" xmlns:a="urn:a"><a:t>{spoken}</a:t></p:sld>')
+        presentation = m.register_asset("入库课件.pptx", slide.getvalue())["id"]
+        picture = m.register_asset("参考配色.png", self.image())["id"]
+        points = ["接收工单", "复核库存", "提交回执"]
+        links = [{"kind": "sequence", "from_shot": 1, "from": a, "to": b, "point": i+2,
+                  "from_point": i+1} for i, (a, b) in enumerate(zip(points, points[1:]))]
+
+        def plan(_instruction, data, validate, **_):
+            self.assertIn(spoken, data["text"])
+            self.assertIn("米白底与墨绿色", data["text"])
+            return "fixture", validate({"shots": [{"title": "入库流转", "spoken": spoken,
+                                                    "points": points, "relations": links}]})
+
+        def observe(_frame, instruction, _request, **_):
+            if "description" in instruction:
+                return "fixture", {"description": "参考图是米白底与墨绿色"}
+            return "fixture", {"name": "入库纸卡", "shade": "#f4f0e8", "ink": "#183329", "accent": "#37694e"}
+
+        with (patch("conversation.semantic_route", return_value=None),
+              patch("providers.analyze_video_frame", side_effect=observe),
+              patch("providers.structured", side_effect=plan)):
+            state = self.send("根据 PPT 和图片生成米白风格的动效模板", "adaptive-material-template", 0,
+                              refs=[presentation, picture])
+        artifact = state["messages"][-1]["artifact"]
+        self.assertEqual(artifact["kind"], "template-draft")
+        self.assertTrue(artifact["animated"])
+        shot = artifact["project"]["scenes"][0]
+        self.assertEqual(shot["bg"], "#f4f0e8")
+        self.assertIn("steps", {group.get("motion_component") for group in shot["groups"]})
+        self.assertTrue(set(points).issubset({layer.get("text") for layer in shot["layers"]}))
 
     def test_course_asks_what_to_reuse_then_rejects_unaligned_captions(self):
         subtitle = m.register_asset("不同版本.srt", "1\n00:00:00,100 --> 00:00:04,600\n版本有误。\n".encode())["id"]
@@ -1209,6 +2008,7 @@ class ConversationTests(TestCase):
         self.assertEqual(state["stage"], "timing")
         self.assertNotIn("timing", state["approvals"])
         self.assertIn("无法与这段配音", state["guided_course"]["issues"][0])
+        self.assertEqual([choice["selected"] for choice in state["events"][-1]["selections"]], [self.voice, subtitle])
 
     def test_uploaded_json_can_be_the_template_when_the_user_chooses_it(self):
         template = {"name": "讲解提要", "ratio": "9:16", "scenes": [{"duration": 5, "bg": "#1a2338"}]}
@@ -1228,7 +2028,8 @@ class ConversationTests(TestCase):
         intent.assert_called_once()
         write.assert_not_called()
         self.assertNotIn("guided_course", state)
-        self.assertEqual(state["messages"][-1]["artifact"]["kind"], "source-material")
+        self.assertEqual(state["messages"][-1]["artifact"]["kind"], "input-choice")
+        self.assertEqual(state["messages"][-1]["artifact"]["recommended"], "input-create-microcourse")
 
     def test_free_text_clarification_uses_the_original_attachments(self):
         brief = m.register_asset("准备材料.md", "讲解如何创建变量。".encode())["id"]
@@ -1262,6 +2063,7 @@ class ConversationTests(TestCase):
             resolved = self.send("让 AI 决定", "delegate-reference", state["version"],
                                  action="choose-automatically", source=card["id"])
         decide.assert_called_once()
+        self.assertEqual(resolved["messages"][-2]["resolved_choice"], {"action": "input-reference"})
         self.assertEqual(resolved["messages"][-1]["artifact"]["kind"], "source-material")
         self.assertIn(brief, resolved["messages"][-1]["artifact"]["material_refs"])
 
@@ -1313,7 +2115,8 @@ class ConversationTests(TestCase):
         with patch("conversation.semantic_route", return_value=response) as decide, \
                 patch("production.script_draft", return_value={"text": "先填出差日期。", "provider": "fixture"}) as draft:
             opened = self.send("帮我写一份口播稿", "ask-about-script", 0)
-            self.assertEqual(opened["messages"][-1]["pending"], "script")
+            self.assertEqual(opened["messages"][-1]["artifact"]["kind"], "requirements")
+            self.assertEqual(opened["messages"][-1]["artifact"]["task"], "script")
             draft.assert_not_called()
             completed = self.send("给新同事讲差旅报销", "topic-reply", opened["version"])
         self.assertEqual(decide.call_args.kwargs["awaiting"], "script")

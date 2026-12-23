@@ -26,16 +26,53 @@ export function ApprovalCard({title,content=[],actions=[],docked=false,composer=
 }
 
 export function SelectionCard({title,options,selected,onSelect,onConfirm,onDecide,onError,note,commands=[],
-                              disabled=false,docked=true,composer=false,style='rows'}){
+                              disabled=false,docked=true,composer=false,style='rows',completed=false,
+                              categories=[],categoryLabel,category,onCategoryChange,filterLabel}){
   const choices=element('div',undefined,'input-choices choice-'+style);
-  choices.setAttribute('role','group');choices.setAttribute('aria-label',title);
+  choices.setAttribute('role',completed?'list':'group');choices.setAttribute('aria-label',title);
+  const optionCopy=option=>[element('strong',option.label),option.detail&&element('small',option.detail)].filter(Boolean);
+  if(completed){
+    choices.className='selection-history-options';
+    let current;
+    for(const option of options){
+      const row=element('div',undefined,'selection-history-option');
+      row.setAttribute('role','listitem');
+      const chosen=option.value===selected;
+      const mark=element('span',chosen?'✓':'○','selection-history-mark');
+      mark.setAttribute('aria-hidden','true');
+      row.append(mark,...optionCopy(option));
+      if(chosen){row.setAttribute('aria-current','true');current=row;}
+      choices.append(row);
+    }
+    if(current)requestAnimationFrame(()=>{
+      if(current.isConnected&&current.offsetTop+current.offsetHeight>choices.clientHeight){
+        choices.scrollTop=current.offsetTop;
+      }
+    });
+    const history=ApprovalCard({title,content:[note,choices]});
+    history.classList.add('selection-history');
+    return history;
+  }
+  category??=options.find(option=>option.value===selected)?.category??categories[0];
+  const categoryBar=categories.length?element('div',undefined,'selection-categories'):null;
+  const categoryButtons=categories.map(name=>{
+    const button=element('button',name);
+    button.type='button';button.disabled=disabled;
+    button.onclick=()=>{category=name;onCategoryChange?.(category);update();};
+    return button;
+  });
+  if(categoryBar){
+    categoryBar.setAttribute('role','group');categoryBar.setAttribute('aria-label',categoryLabel);
+    categoryBar.append(...categoryButtons);
+  }
   const confirm=element('button','下一步','primary');
   confirm.type='button';
   const rows=options.map(option=>{
     const button=element('button',undefined,'input-choice-button');
     button.type='button';button.disabled=disabled;
     button.setAttribute('aria-label',option.label);
-    button.append(...[option.preview,element('strong',option.label),option.detail&&element('small',option.detail)].filter(Boolean));
+    if(option.preview)button.append(option.preview);
+    button.append(...optionCopy(option));
     button.onclick=()=>{selected=option.value;onSelect?.(selected);update();};
     if(option.trailing){
       const row=element('div',undefined,'voice-option');
@@ -44,12 +81,24 @@ export function SelectionCard({title,options,selected,onSelect,onConfirm,onDecid
     }else choices.append(button);
     return button;
   });
+  const search=filterLabel && categoryBar ? element('input') : null;
+  if(search){
+    search.type='search';search.placeholder=filterLabel;search.setAttribute('aria-label',filterLabel);
+    search.oninput=update;categoryBar.append(search);
+  }
+  const inCategory=option=>!option.category||option.category===category && (!search||
+    [option.label,option.detail,option.keywords].join(' ').toLowerCase().includes(search.value.trim().toLowerCase()));
   function update(){
-    rows.forEach((button,index)=>button.setAttribute('aria-pressed',String(options[index].value===selected)));
-    confirm.disabled=disabled||!options.some(option=>option.value===selected);
+    categoryButtons.forEach((button,index)=>button.setAttribute('aria-pressed',String(categories[index]===category)));
+    rows.forEach((button,index)=>{
+      const option=options[index];
+      if(option.category)(option.trailing?button.parentElement:button).hidden=!inCategory(option);
+      button.setAttribute('aria-pressed',String(option.value===selected));
+    });
+    confirm.disabled=disabled||!options.some(option=>option.value===selected&&inCategory(option));
   }
   confirm.onclick=()=>Promise.resolve().then(()=>{
-    const option=options.find(item=>item.value===selected);
+    const option=options.find(item=>item.value===selected&&inCategory(item));
     if(option)return onConfirm(option);
   }).catch(onError);
   update();
@@ -58,10 +107,10 @@ export function SelectionCard({title,options,selected,onSelect,onConfirm,onDecid
     decide.type='button';decide.disabled=disabled;
     decide.onclick=()=>Promise.resolve().then(onDecide).catch(onError);
   }
-  return ApprovalCard({title,content:[note,choices],actions:[decide,...commands,confirm],docked,composer});
+  return ApprovalCard({title,content:[note,categoryBar,choices],actions:[decide,...commands,confirm],docked,composer});
 }
 
-export function DynamicForm({title,fields,values,onSubmit,onError,submitLabel='确认',disabled=false}){
+export function DynamicForm({title,fields,values,onSubmit,onError,submitLabel='确认',disabled=false,docked=false}){
   const form=element('form',undefined,'generated-form');
   for(const field of fields){
     const control=element(field.type||'input');
@@ -81,13 +130,16 @@ export function DynamicForm({title,fields,values,onSubmit,onError,submitLabel='�
   }
   const submit=element('button',submitLabel,'primary');
   submit.type='submit';submit.disabled=disabled;
-  form.append(submit);
+  if(docked){
+    form.id='clarification-form';
+    submit.setAttribute('form',form.id);
+  }else form.append(submit);
   form.onsubmit=event=>{
     event.preventDefault();
     if(disabled)return;
     Promise.resolve().then(()=>onSubmit(Object.fromEntries(new FormData(form)))).catch(onError);
   };
-  return ApprovalCard({title,content:[form]});
+  return ApprovalCard({title,content:[form],actions:docked?[submit]:[],docked});
 }
 
 export function AudioPlayer({src,label='配音试听'}){

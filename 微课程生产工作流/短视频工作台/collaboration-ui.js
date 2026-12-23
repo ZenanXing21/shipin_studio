@@ -1,6 +1,6 @@
 import {duration, makeStage, paint} from './scene.js';
 import {studioPath} from './web-paths.js';
-import {assetFolders,assetInFolder,assetKinds} from './asset-library.js';
+import {assetFolders,assetInFolder,assetKinds,assetUploadZone} from './asset-library.js';
 
 function element(tag, text, className='') {
   const node=document.createElement(tag);
@@ -208,9 +208,10 @@ export async function shareProject(api, confirm, id, teams) {
   location.assign(url);
 }
 
-export async function assetLibrary(api, space, teams, confirm, importDirectory) {
-  const {body,feedback}=box(space.id?space.name+' · 资产库':'我的资产库');
-  let {assets}=await api('space-assets');
+export async function assetLibrary(api, space, teams, confirm, importDirectory, uploadFiles, uploadLimit, project, addShared) {
+  const {body,feedback}=box(project.name+(space.id?' · 团队共享素材':' · 分享项目素材'));
+  const load=()=>api('space-assets?'+new URLSearchParams({folder:project.id}));
+  let {assets,directories}=await load();
   const filter=element('input');filter.placeholder='搜索素材';
   filter.setAttribute('aria-label','搜索素材');
   const kind=menu([['','全部类型'],...assetKinds.map(label=>[label,label])]);
@@ -218,32 +219,41 @@ export async function assetLibrary(api, space, teams, confirm, importDirectory) 
   const directory=menu([]);
   directory.setAttribute('aria-label','素材文件夹');
   const list=element('div',undefined,'workspace-list');
+  if(uploadFiles)body.append(assetUploadZone(async selection=>{
+    await uploadFiles(selection,message=>feedback.textContent=message);
+    ({assets,directories}=await load());updateFolders();draw();
+  },message=>feedback.textContent=message,uploadLimit));
   body.append(actions(filter,kind,directory,importDirectory?button('导入文件夹',async()=>{
     if(await importDirectory(message=>feedback.textContent=message)){
-      ({assets}=await api('space-assets'));updateFolders();draw();
+      ({assets,directories}=await load());updateFolders();draw();
     }
   }):null,button(space.can_review_assets?'入库审核':'我的申请',
     ()=>assetRequests(api,space,teams,confirm))),list);
   function updateFolders(){
-    const paths=assetFolders(assets), selected=directory.value;
+    const paths=assetFolders(assets,directories), selected=directory.value;
     directory.replaceChildren(new Option('全部文件夹',''),...paths.map(path=>new Option(path,path)));
     directory.value=paths.includes(selected)?selected:'';
     directory.hidden=!paths.length;
   }
   function draw(){
     const match=filter.value.trim().toLowerCase();
-    const found=assets.filter(item=>(!kind.value||item.kind===kind.value)&&assetInFolder(item,directory.value)&&
+    const found=assets.filter(item=>!item.library_hidden&&(!kind.value||item.kind===kind.value)&&assetInFolder(item,directory.value)&&
       [item.title,...(item.directories||[])].join(' ').toLowerCase().includes(match));
     list.replaceChildren(...(found.length?found.map(item=>{
       const label=element('span',[item.title,item.kind,...(item.directories||[])].join(' · '),'asset-directory');
       const preview=item.url?openLink('查看',item.url):null;
       const submit=!space.id?button('申请加入团队资产库',async()=>{
-        if(await shareAsset(api,confirm,item,teams))feedback.textContent='已提交。可以在「我的申请」看进度。';
+        if(await shareAsset(api,confirm,item,teams,false,'',project.id))feedback.textContent='已提交。可以在「我的申请」看进度。';
       }):null;
       const copy=!space.id?button('复制到团队项目',async()=>{
-        if(await shareAsset(api,confirm,item,teams,true))feedback.textContent='已复制到所选项目。';
+        if(await shareAsset(api,confirm,item,teams,true,'',project.id))feedback.textContent='已复制到所选项目。';
       }):null;
-      return actions(label,preview,submit,copy);
+      const add=space.id&&space.can_edit?button('加入当前项目',async()=>{
+        await addShared(item.id);
+        feedback.textContent='已加入「'+project.name+'」';
+        add.replaceWith(element('small','已加入'));
+      }):null;
+      return actions(label,preview,submit,copy,add);
     }):[element('p','暂无符合条件的素材')]));
   }
   filter.oninput=kind.onchange=directory.onchange=draw;

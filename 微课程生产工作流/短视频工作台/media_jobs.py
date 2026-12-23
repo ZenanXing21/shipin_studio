@@ -40,12 +40,53 @@ class MediaJobs:
     def start(self, stop):
         self.import_wan_jobs()
         workers = []
-        for kind, handle in (("export", self.render), ("wan", self.generate_wan)):
-            worker = threading.Thread(target=self.queue.run, args=(kind, handle, stop),
+        for kind in ("export", "wan", "asset-import"):
+            worker = threading.Thread(target=self.queue.run, args=(kind, self.handler(kind), stop),
                                       name=f"studio-{kind}", daemon=True)
             worker.start()
             workers.append(worker)
         return workers
+
+    def handler(self, kind):
+        return {"export": self.render, "wan": self.generate_wan, "asset-import": self.import_archive}[kind]
+
+    def archive(self, folder, raw, directory):
+        job_id = m.uid()
+        stage = self.root / "asset-imports" / (job_id + ".zip")
+        stage.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            stage.write_bytes(raw)
+            self.queue.enqueue(job_id, "asset-import", folder, {"directory": directory}, {"status": "queued"})
+        except Exception:
+            stage.unlink(missing_ok=True)
+            raise
+        if self.announce:
+            self.announce("asset-import", self)
+        return {"job": job_id}
+
+    def archive_status(self, job_id):
+        if not re.fullmatch(r"[a-f0-9]{16}", job_id) or not (job := self.queue.get(job_id, "asset-import")):
+            raise FileNotFoundError
+        return job.state
+
+    def import_archive(self, job):
+        stage = self.root / "asset-imports" / (job.id + ".zip")
+        try:
+            files, folders, skipped = flow.read_asset_archive(stage.read_bytes(), job.payload["directory"])
+            result = flow.import_asset_files(job.scope, files, folders, skipped, self.project_lock, archive=True)
+            state = {"status": "done", "result": result}
+        except (ValueError, OSError, TypeError, sqlite3.Error) as error:
+            message = str(error) if isinstance(error, ValueError) and not isinstance(error, UnicodeError) else "服务器无法完成 ZIP 导入，请重试。"
+            state = {"status": "failed", "error": message}
+            logging.warning("Asset import failed (%s)", type(error).__name__)
+        except Exception:
+            logging.exception("Unexpected error in asset import job")
+            state = {"status": "failed", "error": "服务器无法完成 ZIP 导入，请重试。"}
+        self.queue.update(job.id, state)
+        try:
+            stage.unlink(missing_ok=True)
+        except OSError:
+            logging.warning("Could not remove a completed asset import from staging")
 
     def import_wan_jobs(self):
         for path in (self.root / "wan-jobs").glob("*.json"):
@@ -234,13 +275,13 @@ class MediaJobs:
 
 
 class AccountMediaJobs:
-    """Run two workers across private and team queues in round-robin order."""
+    """Run workers across private and team queues in round-robin order."""
     def __init__(self, root, project_lock):
         self.root = root
         self.project_lock = project_lock
         self.lock = threading.Lock()
         self.accounts = {}
-        self.pending = {"export": {}, "wan": {}}
+        self.pending = {"export": {}, "wan": {}, "asset-import": {}}
 
     def for_account(self, root):
         with self.lock:
@@ -281,9 +322,8 @@ class AccountMediaJobs:
                 if stop.is_set():
                     return
                 try:
-                    handle = media.render if kind == "export" else media.generate_wan
                     with m.use_account_data(media.root):
-                        worked = media.queue.run_one(kind, handle)
+                        worked = media.queue.run_one(kind, media.handler(kind))
                     with self.lock:
                         outstanding.pop(media.root, None)
                         if media.queue.pending(kind):
@@ -323,7 +363,7 @@ def save_snapshot(folder, project, index, release):
         if item.get("sha256") and item["sha256"] != digest:
             raise ValueError("素材指纹变化：" + item["title"])
         filenames[key], hashes[key] = relative, digest
-    for name in ("scene.js", "scene.css", "render.html"):
+    for name in ("scene.js", "scene.css", "render.html", "code-art.js"):
         shutil.copyfile(m.HERE / name, folder / name)
     shutil.copyfile(m.FONT, folder / "font.ttf")
     m.save_json(folder / "snapshot.json", {"project": project, "assets": filenames,

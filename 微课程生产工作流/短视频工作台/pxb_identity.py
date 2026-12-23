@@ -168,7 +168,6 @@ class IdentityStore:
                 if entrance not in ("platform", "admin") or role not in ("admin", "manager"):
                     raise TenantActivationRequired(
                         "这个企业还没开通 Studio。请由培训宝企业超管或分管从管理端登录一次。"
-                        "如果培训宝已登录其他账号，请先切换账号，或在无痕窗口打开 Studio。"
                     )
                 tenant_id = uuid4().hex
                 db.execute("INSERT INTO tenants VALUES (?, ?, ?, ?)", (tenant_id, issuer, company, company_name))

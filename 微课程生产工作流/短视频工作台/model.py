@@ -5,12 +5,15 @@ import hashlib
 import json
 import math
 import re
+import code_styles
 import shutil
 import subprocess
 import uuid
 import zipfile
 from pathlib import Path
 from xml.etree import ElementTree
+
+import mg_specs
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
@@ -28,12 +31,18 @@ DOC = {".txt", ".md", ".markdown", ".json", ".docx", ".pptx", ".pdf", ".srt"}
 MAX_SECONDS = 300
 MAX_EPISODE_CHAPTERS = 12
 MAX_EPISODE_SECONDS = MAX_EPISODE_CHAPTERS * MAX_SECONDS
+MAX_PARAGRAPH_SHOTS = 2000  # At most one shot per cue plus splits of long cues.
 MAX_ASSET = 60 * 1024 * 1024
-MOTIONS = ("none", "fade", "rise", "slide", "reveal", "zoom", "pop", "flip", "trace")
-PATH_SHAPES = ("line", "ring", "arc", "check")
-SHAPES = ("rect", "pill", "ellipse", "triangle", "diamond", "hexagon", "arrow", *PATH_SHAPES)
-SHAPE_LIMITS = {"stroke_width": (1, 24), "arc_start": (-360, 360), "arc_sweep": (10, 355)}
+MAX_LAYERS = 96  # two full character rigs plus editable props and labels
+MAX_PPT_LAYERS = 180  # Keep dense diagrams and table cells individually editable.
+PPT_ROLES = ("cover", "chapter", "list", "process", "diagram", "table", "content", "ending")
+MOTIONS = ("none", "fade", "rise", "slide", "reveal", "iris", "zoom", "pop", "flip", "trace", "count",
+           "center-wipe", "diagonal-wipe", "stamp")
+PATH_SHAPES = ("line", "ring", "arc", "check", "route", "gauge", "outline-rect")
+SHAPES = ("rect", "pill", "ellipse", "triangle", "diamond", "hexagon", "arrow", "spark", "pointer", *PATH_SHAPES)
+SHAPE_LIMITS = {"stroke_width": (1, 24), "arc_start": (-360, 360), "arc_sweep": (0, 360), "line_tilt": (-100, 100)}
 MOTION_ASSET_SOURCE = "已确认动效"
+LIBRARY_SOURCES = {"工作台素材", "正式资产库", "项目角色库", "团队资产库", "导入视频", MOTION_ASSET_SOURCE}
 
 
 def data_dir():
@@ -87,10 +96,14 @@ def read_json(path):
 
 
 def save_json(path, content):
+    save_text(path, json.dumps(content, ensure_ascii=False, indent=2))
+
+
+def save_text(path, content):
     path.parent.mkdir(parents=True, exist_ok=True)
     temp = path.with_name(f".{path.name}.{uid()}.tmp")
     try:
-        temp.write_text(json.dumps(content, ensure_ascii=False, indent=2), encoding="utf-8")
+        temp.write_text(content, encoding="utf-8")
         temp.replace(path)
     finally:
         temp.unlink(missing_ok=True)
@@ -134,6 +147,19 @@ def require_asset(asset_id, index, kind):
     return asset_id
 
 
+def canvas_box(raw):
+    """Logical stage coordinates, independent of the editor's zoom and aspect ratio."""
+    if not isinstance(raw, dict) or not {"x", "y", "w", "h"} <= raw.keys():
+        raise ValueError("请在画布内重新框选范围")
+    box = {}
+    for axis, size, limit in (("x", "w", 1920), ("y", "h", 1080)):
+        start, length = number(raw[axis], 0, limit), number(raw[size], 1, limit)
+        if start != raw[axis] or length != raw[size] or start + length > limit + .0001:
+            raise ValueError("选区超出画布，请重新框选")
+        box.update({axis: start, size: length})
+    return box
+
+
 def normalize_changes(raw, seconds, kind, index=None):
     changes = []
     for item in entries(raw, 120):
@@ -148,8 +174,8 @@ def normalize_changes(raw, seconds, kind, index=None):
                   "radius": (0, 1080), "focus_y": (0, 100), **SHAPE_LIMITS}
         common = {"x", "y", "w", "h", "dx", "dy", "opacity", "scale", "hidden", "color", "size"}
         allowed = {
-            "shot": {"bg", "background", "caption_style"},
-            "text": common | {"text", "weight", "align", "font"},
+            "shot": {"bg", "background", "caption_style", "region_tint", "media_tint"},
+            "text": common | {"text", "weight", "align", "font", "ppt_fill"},
             "shape": common | {"radius", "shape", *SHAPE_LIMITS},
             "image": common | {"asset", "fit", "focus_y"},
         }[kind]
@@ -159,7 +185,9 @@ def normalize_changes(raw, seconds, kind, index=None):
         for key, value in fields.items():
             if key in limits:
                 result[key] = number(value, *limits[key])
-            elif key in ("color", "bg"):
+            elif key == "region_tint":
+                result[key] = {**canvas_box(value), "color": color(value.get("color"))}
+            elif key in ("color", "bg", "ppt_fill", "media_tint"):
                 result[key] = color(value)
             elif key == "text" and kind == "text":
                 result[key] = string(value, 1500)
@@ -242,6 +270,10 @@ def normalize_shot(raw, index, seen):
         result["media_frame"] = dict(x=x, y=y, w=number(frame["w"], 1, 1920-x), h=number(frame["h"], 1, 1080-y))
     if raw.get("caption_style") is not None:
         result["caption_style"] = normalize_caption_style(raw["caption_style"])
+    if "transition_in" in raw:
+        result["transition_in"] = number(raw["transition_in"], 0, 1)
+    if isinstance(key := raw.get("scene_group"), str) and re.fullmatch(r"[a-z0-9-]{1,64}", key):
+        result["scene_group"] = key
     if raw.get("chapter_timing"):
         result["chapter_timing"] = normalize_chapter_timing(raw["chapter_timing"])
     groups = []
@@ -253,6 +285,13 @@ def normalize_shot(raw, index, seen):
                    parent=parent, locked=item.get("locked") is True)
         if isinstance(asset:=item.get("motion_asset"),str) and re.fullmatch(r"upload-[a-f0-9]{18}",asset):
             group["motion_asset"]=asset
+        if isinstance(component := item.get("motion_component"), str) and re.fullmatch(r"[a-z][a-z-]{0,40}", component):
+            group["motion_component"] = component
+        if component == "character-code" and isinstance(item.get("rig_id"), str):
+            group["rig_id"] = string(item["rig_id"], 64)
+            if item.get("rig"):
+                import character_runtime
+                group["rig"] = character_runtime.normalize(item["rig"], seconds)
         groups.append(group)
     group_ids = {group["id"] for group in groups}
     result["groups"] = groups
@@ -267,7 +306,11 @@ def normalize_shot(raw, index, seen):
         if raw.get("fit") in ("cover", "contain"):
             result["fit"] = raw["fit"]
     result["locked"] = raw.get("locked") is True
-    for item in entries(raw.get("layers", []), 60):
+    page = raw.get("ppt_page")
+    if isinstance(page, dict) and page.get("role") in PPT_ROLES:
+        result["ppt_page"] = {"number": int(number(page["number"], 1, 10000)), "role": page["role"],
+                              "effects": int(number(page.get("effects", 0), 0, MAX_PPT_LAYERS))}
+    for item in entries(raw.get("layers", []), MAX_PPT_LAYERS if "ppt_page" in result else MAX_LAYERS):
         kind = item.get("type")
         if kind not in ("text", "shape", "image"):
             raise ValueError("元素类型无效")
@@ -277,9 +320,13 @@ def normalize_shot(raw, index, seen):
         for key in entries(item.get("keys", []), 100):
             t = number(key["t"], start, end)
             keys[t] = dict(t=t, x=number(key["x"], -1920, 3840), y=number(key["y"], -1080, 2160))
-            for attr, low, high in (("opacity", 0, 1), ("scale", .05, 8)):
+            if item.get("shape") == "outline-rect" and "w" in key and "h" in key:
+                keys[t].update(w=number(key["w"], 1, 3840), h=number(key["h"], 1, 2160))
+            for attr, low, high in (("opacity", 0, 1), ("scale", .05, 8), ("rotation", -360, 360)):
                 if attr in key:
                     keys[t][attr] = number(key[attr], low, high)
+            if key.get("easing") in ("linear", "in", "out", "smooth"):
+                keys[t]["easing"] = key["easing"]
         motion = item.get("motion", "none")
         align = item.get("align", "left")
         layer = dict(id=identifier(item, seen), type=kind, name=string(item.get("name", "元素")),
@@ -295,6 +342,12 @@ def normalize_shot(raw, index, seen):
                      opacity=number(item.get("opacity", 1), 0, 1), scale=number(item.get("scale", 1), .05, 8),
                      locked=item.get("locked") is True, hidden=item.get("hidden") is True,
                      keys=[keys[t] for t in sorted(keys)])
+        if "rotation" in item:
+            layer["rotation"] = number(item["rotation"], -360, 360)
+        if isinstance(key := item.get("continuity_key"), str) and re.fullmatch(r"[a-z0-9-]{1,64}", key):
+            layer["continuity_key"] = key
+        if kind != "text" and item.get("flip_x") is True:
+            layer["flip_x"] = True
         if item.get("group"):
             if item["group"] not in group_ids:
                 raise ValueError("元素所在图层组不存在")
@@ -303,6 +356,32 @@ def normalize_shot(raw, index, seen):
             layer["changes"] = normalize_changes(item["changes"], seconds, kind, index)
         if item.get("master_layer") is True:
             layer["master_layer"] = True
+        if item.get("ppt_part") in ("brand", "date", "body", "cell", "decor"):
+            layer["ppt_part"] = item["ppt_part"]
+        if kind == "shape":
+            if item.get("shadow") is True:
+                layer["shadow"] = True
+            if "ppt_alpha" in item:
+                layer["ppt_alpha"] = number(item["ppt_alpha"], 0, 1)
+            if item.get("ppt_border"):
+                layer.update(ppt_border=color(item["ppt_border"]),
+                             ppt_width=number(item.get("ppt_width", 1), .1, 48))
+            if item.get("ppt_process") is True:
+                layer["ppt_process"] = True
+        if kind == "shape" and isinstance(path := item.get("ppt_path"), str):
+            # Only our normalized, bounded DrawingML path grammar. Never accept XML, URLs or style text.
+            if not path.startswith("M") or len(path) > 8192 or not re.fullmatch(r"[MLCQZ0-9 .-]+", path):
+                raise ValueError("课件曲线路径无效")
+            layer.update(ppt_path=path, ppt_line=number(item.get("ppt_line", 0), 0, 80))
+        if kind == "text":
+            if isinstance(face := item.get("ppt_font"), str) and re.fullmatch(r"[\w .-]{1,60}", face):
+                layer["ppt_font"] = face
+            if item.get("ppt_valign") in ("center", "end", "start"):
+                layer["ppt_valign"] = item["ppt_valign"]
+            if item.get("ppt_fill"):
+                layer["ppt_fill"] = color(item["ppt_fill"])
+                if isinstance(cell := item.get("ppt_cell"), list) and len(cell) == 3:
+                    layer["ppt_cell"] = [int(number(n, 0, MAX_PPT_LAYERS)) for n in cell]
         if item.get("theme_role") in ("ink", "panel", "accent", "detail"):
             layer["theme_role"] = item["theme_role"]
         if "motion_duration" in item:
@@ -319,15 +398,25 @@ def normalize_shot(raw, index, seen):
             if beat.get("part") in ("label", "panel", "connector", "accent"):
                 layer["beat"]["part"] = beat["part"]
             if "offset" in beat:
-                layer["beat"]["offset"] = number(beat["offset"], -.18, .36)
+                layer["beat"]["offset"] = number(beat["offset"], -.30, .36)
         if kind == "image":
             layer["asset"] = require_asset(item.get("asset"), index, "图片")
+            if item.get("rig_skin") is True:
+                layer["rig_skin"] = True
             if isinstance(request := item.get("scene_request"), str) and re.fullmatch(r"[a-z0-9-]{1,64}", request):
                 layer["scene_request"] = request
             if item.get("fit") in ("cover", "contain"):
                 layer["fit"] = item["fit"]
             if "focus_y" in item:
                 layer["focus_y"] = number(item["focus_y"], 0, 100)
+        if kind in ("shape", "text"):
+            art = item.get("code_art")
+            if isinstance(art, str) and art in code_styles.ART and (kind == "shape" or art in ("type", "glitch")):
+                _, ink, _, _, detail = code_styles.ART[art]["colors"]
+                layer.update(code_styles.program(art, color(item.get("art_detail", detail)),
+                             color(item.get("art_paper", code_styles.ART[art]["colors"][0])),
+                             color(item.get("art_ink", ink)), compact=item.get("art_compact") is True))
+                layer["art_speed"] = number(item.get("art_speed", 1), .25, 3)
         if kind == "shape":
             if item.get("shape") in SHAPES:
                 layer["shape"] = item["shape"]
@@ -352,6 +441,12 @@ def normalize_shot(raw, index, seen):
             if kind == "text" and item.get("text_source") in ("shot_title", "title_initial"):
                 layer["text_source"] = item["text_source"]
         result["layers"].append(layer)
+    if isinstance(mg := raw.get("mg"), dict) and isinstance(mg.get("source"), dict):
+        made = mg.get("layers", [])
+        style = mg.get("style", "")
+        if isinstance(made, list) and isinstance(style, str) and (not style or re.fullmatch(r"mg-[a-z0-9-]{1,35}", style)):
+            result["mg"] = {"style": style, "source": mg_specs.source_fields(mg["source"]),
+                            "layers": [layer["id"] for layer in result["layers"] if layer["id"] in made[:MAX_LAYERS]]}
     return result
 
 
@@ -380,6 +475,20 @@ def project_duration(project):
                max((end for _, _, end in shot_windows(project)), default=0))
 
 
+def shot_granularity(record):
+    generation = record.get("generation")
+    if isinstance(generation, dict) and generation.get("shot_granularity") in ("logic", "paragraph"):
+        return generation["shot_granularity"]
+    return "sentence"
+
+
+def normalize_caption_position(position):
+    # Text centre, in the same logical space as canvas layers.
+    if not isinstance(position, dict) or set(position) != {"x", "y"}:
+        raise ValueError("字幕位置需要横向和纵向坐标")
+    return {"x": number(position["x"], 0, 1920), "y": number(position["y"], 0, 1080)}
+
+
 def normalize_project(raw, index):
     episode = normalize_episode(raw["episode"]) if "episode" in raw else None
     capacity = MAX_EPISODE_CHAPTERS if episode else 1
@@ -388,7 +497,8 @@ def normalize_project(raw, index):
     scenes = []
     chapter_ids = {chapter["id"] for chapter in episode["chapters"]} if episode else set()
     chapter = episode["chapters"][0]["id"] if episode else ""
-    for shot in entries(raw.get("scenes"), capacity * 30):
+    paragraph = shot_granularity(raw) in ("logic", "paragraph")
+    for shot in entries(raw.get("scenes"), MAX_PARAGRAPH_SHOTS if paragraph else capacity * 30):
         normalized = normalize_shot(shot, index, seen)
         if "start" in shot:
             normalized["start"] = number(shot["start"], 0, limit)
@@ -421,6 +531,7 @@ def normalize_project(raw, index):
                           offset=offset, volume=number(item.get("volume", 1), 0, 1),
                           role=role if role in ("voice", "music", "effect") else "voice",
                           muted=item.get("muted") is True, locked=item.get("locked") is True))
+    track_position = raw.get("caption_position")
     captions = []
     boundary = 0
     for cue in entries(raw.get("captions", []), capacity * 1000):
@@ -429,6 +540,9 @@ def normalize_project(raw, index):
         if start < boundary or end <= start or end > total:
             raise ValueError("字幕时间重叠或超出项目时长")
         caption = dict(start=start, end=end, text=string(cue["text"], 500))
+        # Preserve older projects until the first track-wide placement.
+        if track_position is None and cue.get("position") is not None:
+            caption["position"] = normalize_caption_position(cue["position"])
         if words := words_in_cue(cue.get("words"),start,end):
             caption["words"] = words
         captions.append(caption)
@@ -436,6 +550,16 @@ def normalize_project(raw, index):
     result = dict(schema=1, name=string(raw.get("name", "短视频项目")),
                 ratio="9:16" if raw.get("ratio") == "9:16" else "16:9",
                 scenes=scenes, audio=audio, captions=captions, captions_locked=raw.get("captions_locked") is True)
+    if paragraph:
+        result["generation"] = {"shot_granularity": shot_granularity(raw)}
+    if track_position is not None:
+        result["caption_position"] = normalize_caption_position(track_position)
+    if "ppt_style" in raw and any("ppt_page" in shot for shot in scenes):
+        result["ppt_style"] = ppt_options(raw["ppt_style"], scenes)
+        if isinstance(origin := raw.get("ppt_origin"), str) and re.fullmatch(r"upload-[a-f0-9]{18}", origin):
+            result["ppt_origin"] = origin
+    if isinstance(style := raw.get("mg_style"), str) and re.fullmatch(r"mg-[a-z0-9-]{1,35}", style):
+        result["mg_style"] = style
     if "canvas_duration" in timing:
         result["canvas_duration"] = total
     if episode:
@@ -450,12 +574,66 @@ def normalize_project(raw, index):
     return result
 
 
+def ppt_options(values, scenes=None):
+    if not isinstance(values, dict) or values.get("mode", "source") not in ("source", "brand", "content"):
+        raise ValueError("请选择有效的 PPT 风格")
+    clean = {"mode": values.get("mode", "source")}
+    pages = {s["ppt_page"]["number"] for s in scenes or [] if "ppt_page" in s}
+    for name in ("opening", "body", "closing"):
+        page = values.get(name, 0)
+        if type(page) is not int or not (-1 if name == "closing" else 0) <= page <= 10000:
+            raise ValueError("PPT 参考页无效")
+        if page > 0 and scenes is not None and page not in pages:
+            raise ValueError("所选 PPT 参考页不存在或已隐藏，请重新选择")
+        clean[name] = page
+    return clean
+
+
 def default_project(index):
     return normalize_project(read_json(HERE / "demo.json"), index)
 
 
 def asset_file(folder, asset_id, suffix):
     return folder / (asset_id + (".json-body" if suffix == ".json" else suffix))
+
+
+_DAMAGED_LABEL = re.compile(r"�|[─-╿░-▓].*[─-╿░-▓]|[─-╿░-▓][\x80-ÿΑ-ω]|[\x80-ÿΑ-ω][─-╿░-▓]")
+
+
+def readable_name(value, *, legacy_zip=False):
+    """Reverse a mistaken ZIP code page only on a strict, lossless Chinese decode."""
+    if not value or value.isascii():
+        return value
+    for encoding in ("cp437", "latin1", "cp1252"):
+        try:
+            raw = value.encode(encoding)
+        except UnicodeError:
+            continue
+        for codec in ("utf-8", "gb18030"):
+            if codec == "gb18030" and not (legacy_zip or re.search(r"[─-╿░-▓]", value)
+                                          or re.search(r"[\x80-ÿΑ-ω]{4}", value) and encoding == "cp437"):
+                continue
+            try:
+                fixed = raw.decode(codec)
+            except UnicodeError:
+                continue
+            if re.search(r"[\u3400-\u9fff]", fixed) and fixed.isprintable() and fixed.encode(codec) == raw:
+                return fixed
+    return value
+
+
+def display_label(value):
+    title = readable_name(value)
+    return title if title and not _DAMAGED_LABEL.search(title) else ""
+
+
+def asset_label(item):
+    if title := display_label(item.get("title")):
+        return title
+    # Lost bytes cannot be inferred. Use known metadata and a short identifier.
+    hints = (item.get("role_name"), *(item.get("tags") or []))
+    hint = next((name for value in hints if (name := display_label(value))), item.get("kind", "素材"))
+    return f"{hint} · {item['id'][-6:]}{item.get('suffix', '')}"
 
 
 def asset_index():
@@ -474,12 +652,29 @@ def asset_index():
                                      tags=item.get("tags") or item.get("roles") or [])
     for path in (data_dir() / "assets").glob("*.json"):
         item = read_json(path)
+        item["title"] = asset_label(item)
         items[item["id"]] = {**item, "path": asset_file(path.parent, item["id"], item["suffix"])}
     return items
 
 
+def in_library(item):
+    return not item.get("library_hidden") and (bool(item.get("placements")) or
+        item.get("reusable") is not False and
+        (item.get("source") in LIBRARY_SOURCES or item.get("library_approved") is True))
+
+
 def public_asset(item):
-    return {**{key: value for key, value in item.items() if key != "path"},
+    public = {key: value for key, value in item.items() if key != "path"}
+    public["title"] = asset_label(item)
+    if item.get("role_name"):
+        public["role_name"] = display_label(item["role_name"])
+    if item.get("placements"):
+        public["placements"] = []
+        for place in item["placements"]:
+            label = display_label(place["name"]) or public["title"]
+            public["placements"].append(place if label == place["name"] else {**place, "display_name": label})
+    return {**public,
+            **({"library_hidden": True} if not in_library(item) else {}),
             "url": "/media/" + item["id"] if item["kind"] in ("图片", "音频", "视频", "字幕") else None}
 
 
@@ -570,24 +765,29 @@ def document_text(path, limit=12000):
                 break
         text = "\n".join(parts)
     elif suffix in (".docx", ".pptx"):
-        with zipfile.ZipFile(path) as archive:
-            names = ["word/document.xml"] if suffix == ".docx" else sorted(
-                (name for name in archive.namelist() if re.fullmatch(r"ppt/slides/slide\d+\.xml", name)),
-                key=lambda name: int(re.search(r"(\d+)\.xml$", name)[1]))[:30]
-            parts = []
-            for name in names:
-                if archive.getinfo(name).file_size > 4 * 1024 * 1024:
-                    raise ValueError("Office 文档单页内容过大")
-                root = ElementTree.fromstring(archive.read(name))
-                parts.extend("".join(el.text or "" for el in para.iter() if el.tag.endswith("}t"))
-                             for para in root.iter() if para.tag.endswith("}p"))
-                if sum(map(len, parts)) >= limit:
-                    break
-            text = "\n".join(parts)
+        try:
+            with zipfile.ZipFile(path) as archive:
+                names = ["word/document.xml"] if suffix == ".docx" else sorted(
+                    (name for name in archive.namelist() if re.fullmatch(r"ppt/slides/slide\d+\.xml", name)),
+                    key=lambda name: int(re.search(r"(\d+)\.xml$", name)[1]))[:30]
+                parts = []
+                for name in names:
+                    if archive.getinfo(name).file_size > 4 * 1024 * 1024:
+                        raise ValueError("Office 文档单页内容过大")
+                    root = ElementTree.fromstring(archive.read(name))
+                    parts.extend("".join(el.text or "" for el in para.iter() if el.tag.endswith("}t"))
+                                 for para in root.iter() if para.tag.endswith("}p"))
+                    if sum(map(len, parts)) >= limit:
+                        break
+                text = "\n".join(parts)
+        except (zipfile.BadZipFile, KeyError, ElementTree.ParseError, RuntimeError) as exc:
+            raise ValueError(f"无法解析 {suffix[1:].upper()} 文件，请检查文件或重新另存") from exc
     else:
         with path.open(encoding="utf-8-sig") as handle:
             text = handle.read(limit)
     if not text.strip():
+        if suffix == ".docx":
+            raise ValueError("这份 Word 文件没有可提取的正文文字")
         raise ValueError("未提取到文档文字，扫描版 PDF 请先进行 OCR")
     return text[:limit]
 

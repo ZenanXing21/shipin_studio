@@ -1,5 +1,5 @@
 import {layerText,makeStage,paint,shotStart} from './scene.js';
-import {readDesignFile,recognizeTemplateFolder} from './template-import.js';
+import {readDesignFile,readTemplateFile,recognizeTemplateFolder,templateFileAccept} from './template-import.js';
 import {studioAccount,studioPath} from './web-paths.js';
 
 const form = `
@@ -7,29 +7,33 @@ const form = `
     <div class="template-builder-row template-builder-heading">
       <h2 id="markdown-template-title">新建可编辑模板</h2><button type="button" id="close-template-builder">关闭</button>
     </div>
-    <details id="template-generation" open>
-    <summary>从设计稿生成版式</summary>
-    <div class="template-builder-row">
-      <button type="button" id="load-template-folder">导入本地文件夹</button>
-      <button type="button" id="load-template-document">读取 Markdown</button>
-      <button type="button" id="load-template-image">上传参考图</button>
-      <button type="button" id="clear-template-source" hidden>清除导入</button>
-      <input id="template-folder-file" type="file" webkitdirectory multiple hidden>
-      <input id="template-document-file" type="file" accept=".md,.markdown,.txt" hidden>
-      <input id="template-image-file" type="file" accept=".png,.jpg,.jpeg,.webp" hidden>
-    </div>
-    <p id="template-import-status" role="status" hidden></p>
+    <section id="template-source" aria-labelledby="template-source-title">
+      <h3 id="template-source-title">解析文件</h3>
+      <p id="template-input-formats">支持 PPTX、Word（DOCX）、Markdown、TXT 和图片（PNG、JPG、WebP）</p>
+      <button type="button" id="template-file-drop" class="template-file-drop" aria-label="添加文件" aria-describedby="template-input-formats">
+        <span aria-hidden="true">+</span>
+      </button>
+      <input id="template-source-file" type="file" accept="${templateFileAccept}" hidden>
+      <div id="template-source-summary" class="template-builder-row" hidden>
+        <p id="template-import-status" role="status"></p>
+        <button type="button" id="clear-template-source">移除文件</button>
+      </div>
+    </section>
+    <details id="template-generation">
+    <summary>手动输入或引用设计资料</summary>
     <label id="template-master-field" class="template-field" hidden>
       <span>识别到的系列母版</span><select id="template-master"></select>
     </label>
     <label id="template-library-field" class="template-field">
       <span>引用项目资料</span><select id="template-library-reference"></select>
     </label>
-    <label class="template-field"><span>Markdown 设计稿</span>
+    <label class="template-field"><span>设计说明</span>
       <textarea id="template-markdown" rows="6" maxlength="12000"
         placeholder="# 知识要点&#10;- 页眉：淘课微课&#10;- 标题：先确定任务，再选工具&#10;- 页脚：团队学习资料"></textarea>
     </label>
     <div class="template-builder-row">
+      <button type="button" id="load-template-folder">导入本地文件夹</button>
+      <input id="template-folder-file" type="file" webkitdirectory multiple hidden>
       <label for="template-ratio">画幅</label>
       <select id="template-ratio"><option value="16:9">16:9</option><option value="9:16">9:16</option></select>
       <label for="template-mode">生成方式</label>
@@ -42,6 +46,8 @@ const form = `
   </form>`;
 
 export function editableTemplateLayers(project) {
+  // PPT titles are page-specific. Edit them in the single-layer panel.
+  if(project.ppt_style)return [];
   const fields=new Map();
   for(const shot of project.scenes){
     const counts=new Map();
@@ -75,6 +81,11 @@ const templateChanges=typeof BroadcastChannel==='function' ? new BroadcastChanne
 export function templateLibraryChanged(folder) {
   templateChanges?.postMessage({folder, account: studioAccount()});
 }
+export async function useTemplateAssets(api,folder,item){
+  if(item.builtin)return [];
+  const {assets}=await api('template-use',{folder,id:item.id,revision:item.revision});
+  return assets;
+}
 export function watchTemplateLibrary(refresh) {
   templateChanges?.addEventListener('message', event => {
     if (event.data?.account === studioAccount()) refresh(event.data.folder);
@@ -82,6 +93,7 @@ export function watchTemplateLibrary(refresh) {
 }
 
 function representativeTime(shot, selected) {
+  if(shot.ppt_page&&!selected)return Math.max(0,shot.duration-.001);
   const moment=layer=>Math.min(layer.end-.001, layer.start+Math.min((layer.motion_duration??.42)+.02,(layer.end-layer.start)*.75));
   if(selected)return moment(selected);
   const layers=shot.layers.filter(layer=>!layer.hidden);
@@ -137,55 +149,67 @@ export function mountTemplateBuilder({api, upload, onSaved}) {
   const localField=$('template-master-field'), libraryField=$('template-library-field');
   const masterPicker=$('template-master'), libraryPicker=$('template-library-reference');
   const importStatus=$('template-import-status'), status=$('template-build-status'), result=$('template-build-result');
-  let context, source, readVersion=0, busy=false;
+  const close=$('close-template-builder'), filePicker=$('template-source-file');
+  const folderPicker=$('template-folder-file'), drop=$('template-file-drop');
+  const controls=[build,markdown,ratio,mode,masterPicker,libraryPicker,drop,
+    $('load-template-folder'),$('clear-template-source')];
+  let context, source, busy=false, saving=false;
+  const active=details=>dialog.open&&context===details;
   dialog.querySelector('form').onsubmit=event=>event.preventDefault();
-  $('close-template-builder').onclick=()=>{if(!busy)dialog.close();};
-  dialog.oncancel=event=>{if(busy)event.preventDefault();};
+  close.onclick=()=>{if(!saving)dialog.close();};
+  dialog.oncancel=event=>{if(saving)event.preventDefault();};
+  dialog.onclose=()=>{
+    if(dialog.open)return;
+    context=undefined;
+    resetDraft();
+  };
 
-  function setSource(value, message='') {
+  function setSource(value) {
+    if(value?.text || (source?.text && source.text===markdown.value))markdown.value=value?.text||'';
     source=value;
     const masters=source?.masters || [];
     masterPicker.replaceChildren(...masters.map((item,i)=>new Option(item.label,i)));
     localField.hidden=!masters.length;
-    libraryField.hidden=Boolean(masters.length)||!context.library.length;
-    $('clear-template-source').hidden=!source;
-    ratio.disabled=Boolean(masters.length);
-    mode.disabled=Boolean(masters.length);
+    libraryField.hidden=Boolean(source)||!context?.library.length;
+    $('template-source-summary').hidden=!source;
+    importStatus.textContent=masters.length?'已识别 '+masters.length+' 套系列母版':
+      source?.sources.map(file=>file.name).join('、')||'';
     if(masters.length)ratio.value='16:9';
-    importStatus.textContent=message;
-    importStatus.hidden=!message;
-    if(!context.template)result.hidden=true;
-    status.hidden=true;
   }
-  async function readSource(event, folder) {
-    const files=[...event.target.files];
-    event.target.value='';
-    if(!files.length)return;
-    const version=++readVersion;
-    build.disabled=true;
-    try{
-      const reference=source?.reference;
-      const value=folder ? await recognizeTemplateFolder(files) :
-        {masters:[],documents:[],sources:[...files,...(reference?[reference]:[])],reference,text:await readDesignFile(files[0])};
-      if(version!==readVersion)return;
-      if(!folder && !value.text)throw Error('这份 Markdown 文件没有内容');
-      if(value.text || (source?.text && source.text===markdown.value))markdown.value=value.text;
-      setSource(value,value.masters.length ? '已识别 '+value.masters.length+' 套系列母版' :
-        '已读取 '+value.sources.map(file=>file.name).join('、'));
-    }catch(error){
-      if(version===readVersion){importStatus.hidden=false;importStatus.textContent=error.message;}
-    }finally{if(version===readVersion)build.disabled=false;}
+  function updateModes(){
+    ratio.disabled=mode.disabled=Boolean(source?.masters?.length||source?.presentation);
+  }
+  function setBusy(value){
+    busy=value;
+    controls.forEach(control=>{control.disabled=value;});
+    if(!value)updateModes();
+  }
+  function resetDraft(){
+    markdown.value='';
+    mode.value='native';
+    filePicker.value='';
+    folderPicker.value='';
+    libraryPicker.replaceChildren();
+    setSource(undefined);
+    delete drop.dataset.dragging;
+    result.replaceChildren();
+    result.hidden=true;
+    status.textContent='';
+    status.hidden=true;
+    setBusy(false);
   }
   async function request(details, text, linked) {
     const {folder}=details;
     const body={folder,markdown:text,ratio:ratio.value,mode:mode.value,documents:[]};
-    const uploadId=async file=>file ? (await upload(file,folder)).id : undefined;
+    const uploadId=async file=>file?(await upload(file,folder)).id:undefined;
     const master=source?.masters?.[masterPicker.value];
     if(master){
       const [content,theme,bodyHtml,logo]=await Promise.all([
         readDesignFile(master.content),readDesignFile(master.theme,20000),readDesignFile(master.body),uploadId(master.logo)
       ]);
       body.master={label:master.label,content,theme,body:bodyHtml,logo};
+    }else if(source?.presentation || (linked?.kind==='文档' && /\.pptx$/i.test(linked.title))){
+      body.presentation=source?.presentation?await uploadId(source.presentation):linked.id;
     }else{
       const [reference,documents]=await Promise.all([
         uploadId(source?.reference),Promise.all((source?.documents || []).map(uploadId))
@@ -193,10 +217,11 @@ export function mountTemplateBuilder({api, upload, onSaved}) {
       body.reference=reference || (linked?.kind==='图片' ? linked.id : undefined);
       body.documents=linked?.kind==='文档' ? [...new Set([linked.id,...documents])].slice(0,3) : documents;
     }
-    return api('template-markdown',body);
+    if(active(details))return api('template-markdown',body);
   }
   function inputField(label,value,onChange,options={}){
-    const box=document.createElement('label'), caption=document.createElement('span'), field=document.createElement('input');
+    const box=document.createElement('label'), caption=document.createElement('span');
+    const field=document.createElement(options.rows?'textarea':'input');
     box.className='template-field';caption.textContent=label;
     Object.assign(field,options);field.value=value;
     field.addEventListener('input',()=>{
@@ -217,7 +242,10 @@ export function mountTemplateBuilder({api, upload, onSaved}) {
   }
 
   function drawDraft(project,notes,details) {
-    let title=details.template?.title ?? project.name, shot=project.scenes[0], selected, dragging;
+    const textGroups=editableTemplateLayers(project);
+    let title=details.template?.title ?? project.name, shot=project.scenes[0], dragging;
+    const initialLayer=()=>project.ppt_style||textGroups.length?undefined:shot.layers.find(layer=>layer.type==='text');
+    let selected=initialLayer();
     const preview=makeStage(project), fields=document.createElement('div'), store=document.createElement('button');
     const layout=document.createElement('details'), summary=document.createElement('summary'), controls=document.createElement('div');
     preview.dataset.ratio=project.ratio;
@@ -225,6 +253,7 @@ export function mountTemplateBuilder({api, upload, onSaved}) {
     preview.classList.add('template-edit-preview');
     fields.className='template-edit-fields';
     summary.textContent='镜头与图层';controls.className='template-edit-fields';layout.append(summary,controls);
+    layout.open=!textGroups.length||project.scenes.length>1;
     store.type='button';store.className='accent primary';store.textContent=details.template?'保存模板':'存入模板库';
     const textInputs=[];
     const refresh=()=>{
@@ -249,8 +278,17 @@ export function mountTemplateBuilder({api, upload, onSaved}) {
       const images=details.library.filter(item=>item.kind==='图片').map(item=>[item.id,item.title]);
       const imageChoices=current=>images.some(([key])=>key===current)||!current ? images : [[current,'当前图片'],...images];
       if(project.scenes.length>1)all.push(selectField('预览镜头',project.scenes.map(item=>[item.id,item.name]),shot.id,id=>{
-        shot=project.scenes.find(item=>item.id===id);selected=undefined;properties();refresh();
+        shot=project.scenes.find(item=>item.id===id);selected=initialLayer();properties();refresh();
       }));
+      if(shot.layers.length)all.push(selectField('图层',[['','选择图层'],...shot.layers.map(item=>[item.id,item.name])],selected?.id||'',id=>{
+        selected=shot.layers.find(item=>item.id===id);properties();refresh();
+      }));
+      if(selected?.type==='text'){
+        const content=inputField('图层文字',templateFieldValue(project,selected),value=>{
+          setTemplateText([selected],value);refresh();
+        },{maxLength:1500,rows:3});
+        content.classList.add('template-layer-text');all.push(content);
+      }
       const background=project.background||shot.background||shot;
       const colorKey=background===shot?'bg':'color';
       all.push(inputField(project.background?'统一背景色':'镜头背景色',background[colorKey],value=>{
@@ -266,17 +304,12 @@ export function mountTemplateBuilder({api, upload, onSaved}) {
           properties();refresh();
         }));
       }
-      if(shot.layers.length)all.push(selectField('图层',[['','选择图层'],...shot.layers.map(item=>[item.id,item.name])],selected?.id||'',id=>{
-        selected=shot.layers.find(item=>item.id===id);properties();refresh();
-      }));
       if(selected){
         all.push(inputField('图层名称',selected.name,value=>{selected.name=value;},{maxLength:100}),
           number('横向位置', 'x',-1920,3840,'any'),number('纵向位置','y',-1080,2160,'any'),
           number('宽度','w',selected.type==='shape'?1:4,3840,'any'),
           number('高度','h',selected.type==='shape'?1:4,2160,'any'),number('透明度','opacity',0,1,'any'));
-        if(selected.type==='text')all.push(inputField('图层文字',templateFieldValue(project,selected),value=>{
-          setTemplateText([selected],value);refresh();
-        },{maxLength:1500}),number('字号','size',8,900,'any'));
+        if(selected.type==='text')all.push(number('字号','size',8,900,'any'));
         if(selected.type!=='image')all.push(inputField('图层颜色',selected.color,value=>{
           selected.color=value;refresh();
         },{type:'color'}));
@@ -309,7 +342,22 @@ export function mountTemplateBuilder({api, upload, onSaved}) {
     };
     preview.onlostpointercapture=()=>{dragging=undefined;properties();};
     fields.append(inputField('模板名称',title,value=>{title=value;},{maxLength:100}));
-    for(const layers of editableTemplateLayers(project)){
+    if(project.ppt_style){
+      const options=project.ppt_style;
+      const pages=project.scenes.filter(s=>s.ppt_page).map(s=>[String(s.ppt_page.number),s.name]);
+      fields.append(selectField('画面风格',[['source','保留 PPT 原风格'],['brand','保留品牌风格，优化布局'],
+        ['content','仅用内容，重新设计']],options.mode,value=>options.mode=value));
+      for(const [key,name,defaults] of [['opening','片头参考',[['0','直接进入正文']]],
+        ['body','片中参考',[['0','按分镜内容自动匹配']]],
+        ['closing','片尾参考',[['0','保留最后一镜正文'],['-1','沿用片头风格收束']]]]){
+        fields.append(selectField(name,[...defaults,...pages],String(options[key]),value=>{
+          options[key]=Number(value);
+          shot=project.scenes.find(s=>s.ppt_page?.number===(value==='-1'?options.opening:Number(value)))||shot;
+          selected=undefined;properties();refresh();
+        }));
+      }
+    }
+    for(const layers of textGroups){
       const [layer]=layers;
       const box=inputField(layer.name,templateFieldValue(project,layer),value=>{
         setTemplateText(layers,value);
@@ -319,94 +367,105 @@ export function mountTemplateBuilder({api, upload, onSaved}) {
       fields.append(box);
     }
     store.onclick=async()=>{
+      if(busy||!active(details))return;
       status.hidden=false;
       if(!title.trim()){status.textContent='请输入模板名称';return;}
-      busy=true;store.disabled=true;
+      saving=true;
+      setBusy(true);
+      close.disabled=true;
+      store.disabled=true;
       try{
         const name=title.trim();
         const item=await api('template-save',{folder:details.folder,name,project:{...project,name},
           id:details.template?.id,revision:details.template?.revision});
         dialog.close();
-        markdown.value='';
-        setSource(undefined);
-        result.replaceChildren();
         templateLibraryChanged(details.folder);
         await onSaved(item,details.folder,Boolean(details.template));
-      }catch(error){status.hidden=false;status.textContent=error.message;store.disabled=false;}
-      finally{busy=false;}
+      }catch(error){
+        if(active(details)){status.textContent=error.message;store.disabled=false;}
+      }finally{
+        saving=false;
+        close.disabled=false;
+        if(active(details))setBusy(false);
+      }
     };
     result.replaceChildren(preview,fields,layout,store);result.hidden=false;
     properties();refresh();
     status.hidden=false;
     status.textContent=notes?.length ? notes.join(' ') : '可在预览里拖动图层，也可以在下方修改文字。';
   }
-  build.onclick=async()=>{
-    if(busy)return;
-    const text=markdown.value.trim(), linked=context.library.find(item=>item.id===libraryPicker.value);
-    status.hidden=false;
-    if(!text && !linked && !source?.reference && !source?.masters?.length && !source?.documents?.length){
-      status.textContent='请输入 Markdown 设计稿，或导入参考资料';return;
-    }
+  async function generate(read){
+    if(busy||!dialog.open)return;
     const details=context;
-    const controls=[build,markdown,ratio,mode,masterPicker,libraryPicker,$('load-template-folder'),
-      $('load-template-document'),$('load-template-image'),$('clear-template-source')];
-    busy=true;controls.forEach(control=>{control.disabled=true;});
+    setBusy(true);
     const hadDraft=!result.hidden;
     result.hidden=true;
-    status.textContent=source?.masters?.length ? '正在导入系列母版…' :
-      mode.value==='artwork' ? '正在生成底图和可编辑文字…' : '正在解析文字、色板与版位…';
+    status.hidden=false;status.textContent='正在解析资料并生成草稿…';
     try{
-      const {project,notes}=await request(details,text,linked);
+      if(read){
+        const next=await read();
+        if(!active(details))return;
+        setSource(next);
+      }
+      const text=markdown.value.trim(), linked=!source&&details.library.find(item=>item.id===libraryPicker.value);
+      if(!text&&!linked&&!source)throw Error('请上传文件、填写设计说明或引用项目资料');
+      const draft=await request(details,text,linked);
+      if(!active(details))return;
+      const {project,notes}=draft;
       drawDraft(project,notes,details);
-    }catch(error){status.textContent=error.message;result.hidden=!hadDraft;}
-    finally{
-      busy=false;controls.forEach(control=>{control.disabled=false;});
-      ratio.disabled=Boolean(source?.masters?.length);
-      mode.disabled=Boolean(source?.masters?.length);
+      if(read)result.querySelector('input')?.focus({preventScroll:true});
+    }catch(error){
+      if(active(details)){status.textContent=error.message;result.hidden=!hadDraft;}
+    }finally{
+      if(active(details))setBusy(false);
     }
+  }
+  build.onclick=()=>generate();
+  drop.onclick=()=>filePicker.click();
+  $('load-template-folder').onclick=()=>folderPicker.click();
+  filePicker.onchange=()=>{
+    const [file]=filePicker.files;filePicker.value='';
+    if(file)generate(()=>readTemplateFile(file));
   };
-  $('load-template-folder').onclick=()=>$('template-folder-file').click();
-  $('load-template-document').onclick=()=>$('template-document-file').click();
-  $('load-template-image').onclick=()=>$('template-image-file').click();
-  $('template-folder-file').onchange=event=>readSource(event,true);
-  $('template-document-file').onchange=event=>readSource(event,false);
-  $('template-image-file').onchange=event=>{
-    const image=event.target.files[0];
-    event.target.value='';
-    if(!image)return;
-    ++readVersion;
-    const next={masters:[],documents:source?.documents||[],text:source?.text||'',reference:image};
-    setSource(next,'已选版式参考图 '+image.name);
-    build.disabled=false;
+  folderPicker.onchange=()=>{
+    const files=[...folderPicker.files];folderPicker.value='';
+    if(files.length)generate(()=>recognizeTemplateFolder(files));
+  };
+  drop.ondragover=event=>{
+    if(!event.dataTransfer.types.includes('Files'))return;
+    event.preventDefault();event.dataTransfer.dropEffect=busy?'none':'copy';
+    if(!busy)drop.dataset.dragging='true';
+  };
+  drop.ondragleave=()=>{delete drop.dataset.dragging;};
+  drop.ondrop=event=>{
+    event.preventDefault();
+    delete drop.dataset.dragging;
+    if(busy||!event.dataTransfer.files.length)return;
+    generate(()=>{
+      if(event.dataTransfer.files.length!==1)throw Error('请一次上传一个模板文件');
+      return readTemplateFile(event.dataTransfer.files[0]);
+    });
   };
   $('clear-template-source').onclick=()=>{
-    ++readVersion;
-    if(source?.text===markdown.value)markdown.value='';
     setSource(undefined);
     ratio.value=context.ratio;
-    build.disabled=false;
+    updateModes();
+    status.hidden=result.hidden;
+    if(!result.hidden)status.textContent='可以继续编辑并保存当前草稿。';
   };
 
   return ({folder,ratio:initialRatio='16:9',assets=[],template})=>{
-    if(busy||dialog.open)return;
-    if(context?.folder!==folder || template || context?.template){
-      ++readVersion;
-      context={folder,ratio:initialRatio,library:[]};
-      markdown.value='';
-      mode.value='native';
-      setSource(undefined);
-      result.replaceChildren();result.hidden=true;
-      build.disabled=false;
-    }
-    context={folder,ratio:initialRatio,template,library:assets.filter(item=>['文档','图片'].includes(item.kind) && item.reusable!==false)};
-    const cited=libraryPicker.value;
+    if(saving||dialog.open)return;
+    context={folder,ratio:initialRatio,template,library:assets.filter(item=>!item.library_hidden&&['文档','图片'].includes(item.kind)&&item.reusable!==false)};
+    resetDraft();
     libraryPicker.replaceChildren(new Option('无',''),...context.library.map(item=>new Option(item.title,item.id)));
-    if(context.library.some(item=>item.id===cited))libraryPicker.value=cited;
-    libraryField.hidden=Boolean(source?.masters?.length)||!context.library.length;
-    ratio.value=source?.masters?.length ? '16:9' : initialRatio;
+    ratio.value=initialRatio;
     $('markdown-template-title').textContent=template?'编辑模板':'新建可编辑模板';
-    $('template-generation').open=!template;
-    if(!dialog.open)dialog.showModal();
-    if(template)drawDraft(template.project,[],context);
+    $('template-source').hidden=Boolean(template);
+    $('template-generation').hidden=Boolean(template);
+    $('template-generation').open=false;
+    dialog.showModal();
+    dialog.scrollTop=0;
+    if(template)drawDraft(structuredClone(template.project),[],context);
   };
 }

@@ -1,9 +1,11 @@
-"""Regression coverage for opening Studio on Windows when a port is in use."""
+"""Regression coverage for Studio's command-line startup and local listeners."""
 from contextlib import contextmanager
 from http.client import HTTPConnection
 import os
 from pathlib import Path
 import socket
+import subprocess
+import sys
 from tempfile import TemporaryDirectory
 import threading
 import unittest
@@ -31,6 +33,13 @@ class StartupTests(unittest.TestCase):
         data = patch.object(server.m, "DATA", Path(directory.name))
         data.start()
         self.addCleanup(data.stop)
+
+    def test_cli_loads_with_a_fresh_interpreter(self):
+        entrypoint = server.m.HERE / "server.py"
+        result = subprocess.run([sys.executable, "-X", "utf8", str(entrypoint), "--help"],
+                                cwd=server.m.ROOT, capture_output=True, encoding="utf-8", timeout=30)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("--port", result.stdout)
 
     def test_dotenv_defaults_to_server_directory_and_preserves_environment(self):
         with TemporaryDirectory() as folder, patch.dict(os.environ, {"ARK_MODEL": "injected"}, clear=True):
@@ -62,6 +71,24 @@ class StartupTests(unittest.TestCase):
             listener, actual_port = server.find_open_target([port])
             self.assertIsNone(listener)
             self.assertEqual(actual_port, port)
+
+    def test_enterprise_startup_does_not_reuse_a_local_instance_of_the_same_build(self):
+        with patch.dict(os.environ, {"STUDIO_AUTH_MODE": "local"}):
+            local = server.StudioServer(("127.0.0.1", 0), server.StudioHandler)
+        with run_service(local) as port, patch.object(server.pxb_auth.Settings, "from_environment") as settings:
+            settings.return_value.origin = "https://studio.example.test"
+            self.assertFalse(server.studio_ready(port))
+
+    def test_open_passes_an_old_backend_that_only_matches_the_workspace(self):
+        class OldStudio(server.StudioHandler):
+            def do_GET(self):
+                self.json({key: server.HEALTH[key] for key in ("service", "workspace")})
+
+        with run_service(server.StudioServer(("127.0.0.1", 0), OldStudio)) as occupied:
+            listener, actual_port = server.find_open_target([occupied, 0])
+            if listener is not None:
+                listener.server_close()
+            self.assertNotEqual(actual_port, occupied, "新版页面不能复用旧模板接口")
 
     def test_proxy_origin_is_optional_and_does_not_replace_loopback_host(self):
         public = "https://studio.example.test"

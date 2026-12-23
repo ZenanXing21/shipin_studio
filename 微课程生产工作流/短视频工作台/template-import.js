@@ -6,10 +6,37 @@ const referenceName = /参考|背景|底图|样图|封面|reference|sample|previ
 const excluded = /(?:^|\/)(?:\.[^/]+|node_modules|__pycache__|dist)(?:\/|$)/i;
 
 export const templateTextLimit = 12000;
+export const templateFileAccept = '.pptx,.docx,.md,.markdown,.txt,.png,.jpg,.jpeg,.webp';
 
 export async function readDesignFile(file, limit = templateTextLimit) {
   if (!file) return '';
-  return (await file.slice(0, limit * 4).text()).replace(/\r\n?/g, '\n').trim().slice(0, limit);
+  const blob = file.slice(0, limit * 4);
+  const bytes = new Uint8Array(await blob.arrayBuffer());
+  const utf16 = bytes[0] === 255 && bytes[1] === 254 ? 'utf-16le' :
+    bytes[0] === 254 && bytes[1] === 255 ? 'utf-16be' : '';
+  let text;
+  try {
+    text = new TextDecoder(utf16 || 'utf-8', {fatal:true}).decode(bytes, {stream:blob.size < file.size});
+  } catch {
+    text = new TextDecoder('gb18030').decode(bytes);
+  }
+  return text.replace(/\r\n?/g, '\n').trim().slice(0, limit);
+}
+
+export async function readTemplateFile(file) {
+  if (!file.size) throw new Error('这个文件是空的，请重新选择');
+  const source = {sources:[file], text:''};
+  if (/\.pptx$/i.test(file.name)) return {...source, presentation:file};
+  if (/\.docx$/i.test(file.name)) return {...source, documents:[file]};
+  if (imageFile.test(file.name)) return {...source, reference:file};
+  if (/\.(md|markdown|txt)$/i.test(file.name)) {
+    const text = await readDesignFile(file);
+    if (!text) throw new Error('没有读到文字，请检查文件内容');
+    return {...source, text};
+  }
+  if (/\.ppt$/i.test(file.name)) throw new Error('请先将旧版 PowerPoint 文件另存为 .pptx，再上传');
+  if (/\.doc$/i.test(file.name)) throw new Error('请先将旧版 Word 文件另存为 .docx，再上传');
+  throw new Error('请选择 PPTX、DOCX、Markdown、TXT、PNG、JPG 或 WebP 文件');
 }
 
 function pathOf(file) {

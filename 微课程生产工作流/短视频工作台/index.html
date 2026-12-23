@@ -2,12 +2,13 @@
 <html lang="zh-CN">
 <head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>淘课 Studio · 短视频工作台</title>
-<link rel="stylesheet" href="scene.css"><link rel="stylesheet" href="studio.css"><link rel="stylesheet" href="template-builder.css"><link rel="stylesheet" href="collaboration.css"></head>
+<link rel="stylesheet" href="{{ui}}scene.css"><link rel="stylesheet" href="{{ui}}studio.css"><link rel="stylesheet" href="{{ui}}template-builder.css"><link rel="stylesheet" href="{{ui}}collaboration.css"><link rel="stylesheet" href="{{ui}}editor-theme.css">
+<link rel="icon" href="{{ui}}components/taoke.png"></head>
 <body>
-<header class="topbar"><a id="back-chat" class="quiet" href="./">‹ 返回聊天</a>
-  <div class="brand"><span class="mark" aria-hidden="true"><i></i><i></i><i></i></span><span>淘课 <b>Studio</b></span></div>
+<header class="topbar"><a id="back-chat" class="quiet" href="./"><i data-icon="arrow-left"></i>返回对话</a>
+  <div class="brand"><img width="26" height="26" src="{{ui}}components/taoke.png" alt=""><span>淘课 <b>Studio</b></span></div>
   <div class="project-control"><select id="projects" aria-label="切换项目"></select><button id="new-project" class="icon" title="新建项目" aria-label="新建项目">＋</button></div>
-  <div class="top-actions"><span id="status" role="status">正在加载</span><button id="edit-control" class="quiet" hidden>编辑交接</button><button id="video-history" class="quiet">历史版本</button><button id="studio-signout" class="quiet" hidden>退出 Studio</button><button id="save" class="quiet">保存</button><button id="export" class="accent">↑ 导出视频</button></div>
+  <div class="top-actions"><span id="status" role="status">正在加载</span><button id="edit-control" class="quiet" hidden>编辑交接</button><button id="video-history" class="quiet"><i data-icon="history"></i>历史版本</button><button id="studio-signout" class="quiet" hidden>退出 Studio</button><button id="save" class="quiet">保存</button><button id="export" class="accent"><i data-icon="download"></i>导出视频</button></div>
 </header>
 <main class="workspace">
   <aside class="left panel">
@@ -19,11 +20,12 @@
     <section id="tab-media" class="tab-content">
       <div class="section-head"><h2>项目素材</h2><button id="upload" class="small">＋ 导入</button></div>
       <button id="upload-directory" class="small full">导入文件夹</button>
+      <small id="asset-upload-limit" class="muted" hidden></small>
       <div id="wan-controls" hidden>
         <button id="wan-generate" class="small">万相生成镜头</button>
         <div id="wan-job" aria-live="polite"></div>
       </div>
-      <input id="file" type="file" multiple hidden accept=".png,.jpg,.jpeg,.webp,.mp4,.webm,.mp3,.wav,.m4a,.aac,.ogg,.txt,.md,.markdown,.json,.docx,.pptx,.pdf,.srt">
+      <input id="file" type="file" multiple hidden accept=".png,.jpg,.jpeg,.webp,.mp4,.webm,.mp3,.wav,.m4a,.aac,.ogg,.txt,.md,.markdown,.json,.docx,.pptx,.pdf,.srt,.zip">
       <input id="search" type="search" placeholder="搜索素材与参考资料" aria-label="搜索素材">
       <select id="media-directory" aria-label="素材文件夹" hidden></select>
       <div id="media-kinds" class="chips"><button data-kind="全部" aria-pressed="true">全部</button><button data-kind="图片">图片</button><button data-kind="视频">视频</button><button data-kind="文档">文档</button><button data-kind="音频">音频</button><button data-kind="字幕">字幕</button><button data-kind="动效">动效</button></div>
@@ -53,21 +55,29 @@
     <footer class="panel-foot"><span class="online"></span> 本机工作区</footer>
   </aside>
   <section class="viewer panel" aria-label="视频预览">
-    <div class="viewer-header"><h2>监视器</h2><span id="shot-name"></span><select id="ratio" aria-label="画布比例"><option value="16:9">16:9</option><option value="9:16">9:16</option></select></div>
+    <div class="viewer-header"><h2>监视器</h2><span id="shot-name"></span>
+      <button id="pick-area" type="button" aria-pressed="false" title="拖框选中组件，按住 Shift 拖框只调框内颜色，Esc 取消">框选画面</button>
+      <select id="ratio" aria-label="画布比例"><option value="16:9">16:9</option><option value="9:16">9:16</option></select></div>
     <div id="stage-wrap"><div id="frame" tabindex="0" role="region" aria-label="编辑画布" aria-keyshortcuts="Delete"></div></div>
     <div class="transport">
       <input id="monitor-scrub" type="range" min="0" max="0" value="0" step="0.001" aria-label="播放进度" title="拖动预览 · 方向键逐帧">
       <input class="timecode" id="timecode" value="00:00:00:00" aria-label="播放头时间码" title="输入时:分:秒:帧，或秒数 · 30 fps">
       <div class="transport-actions">
-        <button id="prev" class="icon" title="前一帧" aria-label="前一帧">‹</button>
+        <button id="prev" class="icon" title="前一帧" aria-label="前一帧"><i data-icon="step-back"></i></button>
         <button id="play" class="play" title="播放 / 暂停 · 空格" aria-label="播放">▶</button>
-        <button id="next" class="icon" title="后一帧" aria-label="后一帧">›</button>
+        <button id="next" class="icon" title="后一帧" aria-label="后一帧"><i data-icon="step-forward"></i></button>
       </div>
       <span id="total" class="timecode dim"></span>
     </div>
   </section>
-  <aside class="inspector panel"><div class="section-head"><h2 id="inspector-title">属性检查器</h2><button id="copilot-toggle" class="small" aria-label="对话副驾驶" aria-pressed="false">对话副驾驶</button><button id="undo" class="icon" title="撤销 Ctrl+Z" aria-label="撤销">↶</button><button id="redo" class="icon" title="重做 Ctrl+Shift+Z" aria-label="重做">↷</button></div>
-    <div id="inspector"></div>
+  <aside class="inspector panel">
+    <div class="section-head">
+      <div class="inspector-tabs" role="tablist" aria-label="编辑器侧栏">
+        <button id="properties-tab" type="button" role="tab" aria-selected="true" aria-controls="properties-panel">属性检查器</button>
+        <button id="copilot-toggle" type="button" role="tab" aria-selected="false" aria-controls="copilot" tabindex="-1">对话副驾驶</button>
+      </div>
+      <button id="undo" class="icon" title="撤销 Ctrl+Z" aria-label="撤销"><i data-icon="undo-2"></i></button><button id="redo" class="icon" title="重做 Ctrl+Shift+Z" aria-label="重做"><i data-icon="redo-2"></i></button>
+    </div>
     <div id="range-pane" hidden>
       <div class="range-heading"><strong id="range-label"></strong><button id="range-close" class="small">属性</button></div>
       <div class="pair"><label class="field"><span>入点（秒）</span><input id="range-start" type="number" step=".001"></label><label class="field"><span>出点（秒）</span><input id="range-end" type="number" step=".001"></label></div>
@@ -80,14 +90,15 @@
       <p id="range-summary" aria-live="polite"></p>
       <div class="row-actions"><button id="range-original" class="small" hidden>看原版</button><button id="range-on" class="small" hidden>查看修改</button><button id="range-apply" class="accent" hidden>只应用到选区</button></div>
     </div>
-    <section id="copilot" hidden aria-label="对话副驾驶">
+    <section id="properties-panel" role="tabpanel" aria-labelledby="properties-tab"><div id="inspector"></div></section>
+    <section id="copilot" role="tabpanel" aria-labelledby="copilot-toggle" hidden>
       <iframe id="copilot-frame" title="Studio 对话副驾驶"></iframe>
     </section>
   </aside>
   <section class="timeline panel" aria-label="剪辑时间线">
     <div class="timeline-toolbar"><h2>时间线</h2><div class="edit-tools">
       <button id="range-tool" class="small" aria-pressed="false" title="拖动划时间，单击轨道切换选中">时间选区</button><button id="add-group" class="small">＋ 组</button><button id="add-shot" class="small">＋ 镜头</button><button id="add-text" class="small">＋ 文本框</button><button id="add-shape" class="small">＋ 图形</button><button id="add-watermark" class="small">＋ 水印</button><button id="shared-background" class="small" aria-pressed="false">统一背景</button></div>
-      <div class="timeline-tools"><output id="timing-feedback" hidden></output><button id="timeline-follow" class="small" aria-pressed="true" title="让时间线横向跟随播放头">跟随播放</button><button id="snap" class="small" aria-pressed="true" title="对齐画布元素或时间线片段。拖动时按 Alt 暂停吸附">吸附</button>
+      <div class="timeline-tools"><output id="timing-feedback" hidden></output><button id="timeline-follow" class="small" aria-pressed="true" title="让时间线横向跟随播放头">跟随播放</button><button id="snap" class="small" aria-pressed="true" title="自动对齐字幕、画布元素和时间线片段。拖动时按 Alt 暂停吸附">吸附</button>
         <label class="zoom">缩放 <input id="zoom" type="range" min="55" max="250" value="100" aria-label="时间线缩放"></label></div>
     </div>
     <div id="timeline-scroll" tabindex="0" aria-label="时间线片段" aria-keyshortcuts="Delete ArrowLeft ArrowRight Shift+ArrowLeft Shift+ArrowRight"><div id="timeline-content"></div></div>
@@ -96,5 +107,5 @@
 <div id="save-error" role="alert" hidden></div>
 <div id="notice" role="alert" hidden></div>
 <dialog id="dialog"><form method="dialog"><h2 id="dialog-title"></h2><div id="dialog-body"></div><div class="dialog-actions"><button value="cancel" class="small">取消</button><button value="ok" class="accent" id="dialog-ok">确定</button></div></form></dialog>
-<script type="module" src="studio.js"></script></body></html>
+<script type="module" src="{{ui}}studio.js"></script></body></html>
 

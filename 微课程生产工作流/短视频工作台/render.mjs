@@ -4,14 +4,14 @@ import {once} from 'node:events';
 import {spawn} from 'node:child_process';
 import {chromium} from '../../.agents/skills/ppt-microcourse/assets/portable-kit/node_modules/playwright/index.mjs';
 import {inside,run,sha} from '../../.agents/skills/ppt-microcourse/assets/portable-kit/lib/core.mjs';
-import {duration} from './scene.js';
+import {duration, exportFrameCount} from './scene.js';
 
 const folder = path.resolve(process.argv[2]);
 const output = path.resolve(process.argv[3] ?? folder);
 const {project, assets, workflow_release, asset_sha256} = JSON.parse(fs.readFileSync(path.join(folder, 'snapshot.json'), 'utf8'));
 const fps = 30;
 const seconds = duration(project);
-const frames = Math.ceil(seconds * fps - 1e-7);
+const frames = exportFrameCount(seconds, fps);
 const dims = project.ratio === '9:16' ? {width: 1080, height: 1920} : {width: 1920, height: 1080};
 const ffmpeg = process.env.MICROCOURSE_FFMPEG || 'ffmpeg';
 const ffprobe = process.env.MICROCOURSE_FFPROBE || 'ffprobe';
@@ -20,7 +20,7 @@ const partial = path.join(output, 'video.partial.mp4');
 const types = {'.js':'text/javascript','.css':'text/css','.html':'text/html; charset=utf-8','.json':'application/json',
   '.ttf':'font/ttf','.png':'image/png','.jpg':'image/jpeg','.jpeg':'image/jpeg','.webp':'image/webp','.svg':'image/svg+xml',
   '.mp4':'video/mp4','.webm':'video/webm'};
-const allowed = new Set(['scene.js','scene.css','render.html','snapshot.json','font.ttf',...Object.values(assets)]);
+const allowed = new Set(['scene.js','code-art.js','scene.css','render.html','snapshot.json','font.ttf',...Object.values(assets)]);
 
 function isAnimatedImage(relative) {
   const extension = path.extname(relative);
@@ -149,6 +149,8 @@ try {
   }
   fs.renameSync(partial,video);
   fs.writeFileSync(path.join(output,'report.json'),JSON.stringify({workflow_release, review:'draft', decode_ok:true, frames, fps,
+    character_tracks:project.scenes.flatMap((shot,i)=>(shot.groups||[]).filter(g=>g.rig?.type==='rigged-character')
+      .map(g=>({shot:i+1,id:g.rig_id,role:g.rig.role,actions:g.rig.clips,contacts:g.rig.contacts}))),
     captured_frames:captured,
     ...dims, duration:Number(info.format.duration), audio_codec:sound?.codec_name || null, captions:project.captions.length,
     asset_sha256, video_sha256:sha(video)},null,2));

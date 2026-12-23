@@ -99,6 +99,9 @@ def assemble(name, chapters):
     ratio = chapters[0][1]["ratio"]
     episode = {"chapters": []}
     project = dict(name=name, ratio=ratio, episode=episode, scenes=[], audio=[], captions=[], captions_locked=False)
+    positions = [source.get("caption_position") for _, source in chapters if source["captions"]]
+    if positions and positions[0] and all(pos == positions[0] for pos in positions):
+        project["caption_position"] = positions[0].copy()
     positioned = any("canvas_duration" in source for _, source in chapters)
     offset = 0
     for label, source in chapters:
@@ -117,6 +120,9 @@ def assemble(name, chapters):
         project["audio"].extend({**shifted(clip, offset), "id": m.uid()} for clip in source["audio"])
         for cue in source["captions"]:
             moved = shifted(cue, offset)
+            # Keep distinct section layouts until the assembled track is moved.
+            if "caption_position" not in project and source.get("caption_position"):
+                moved["position"] = source["caption_position"].copy()
             if cue.get("words"):
                 moved["words"] = [{**word, "start": round(word["start"] + offset, 3)} for word in cue["words"]]
             project["captions"].append(moved)

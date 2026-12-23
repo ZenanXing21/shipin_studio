@@ -8,7 +8,7 @@ import model as m
 import production as flow
 
 
-EPHEMERAL = {"messages", "preview", "version", "last_edit", "memory_view"}
+EPHEMERAL = {"messages", "preview", "version", "last_edit", "memory_view", "visual_review", "_portrait"}
 
 
 def snapshot(project, state):

@@ -47,6 +47,19 @@ class EpisodeTests(unittest.TestCase):
         self.assertTrue(result["captions_locked"])
         self.assertEqual(m.normalize_project(result, index), result)
 
+    def test_assemble_keeps_caption_track_positions(self):
+        anchor = {"x": 960, "y": 250}
+        raw = {"scenes": [{"duration": 2}], "captions": [{"start": 0, "end": 1, "text": "字幕"}]}
+        moved = m.normalize_project({**raw, "caption_position": anchor}, {})
+        default = m.normalize_project(raw, {})
+        same = m.normalize_project(episodes.assemble("同位置", [("甲", moved), ("乙", moved)]), {})
+        self.assertEqual(same["caption_position"], anchor)
+        mixed = m.normalize_project(episodes.assemble("不同位置", [("甲", moved), ("乙", default)]), {})
+        self.assertNotIn("caption_position", mixed)
+        self.assertEqual(mixed["captions"][0]["position"], anchor)
+        self.assertNotIn("position", mixed["captions"][1])
+        self.assertNotIn("position", moved["captions"][0])
+
     def test_mixed_ratio_fits_editable_frames_and_changes(self):
         landscape = m.normalize_project({"scenes": [{"duration": 1}]}, {})
         portrait = m.normalize_project({"ratio": "9:16", "scenes": [{"duration": 1, "layers": [

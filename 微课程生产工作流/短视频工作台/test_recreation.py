@@ -411,7 +411,8 @@ class RecreationTests(unittest.TestCase):
         with patch("captions.audio_pauses", return_value=[(4320,4620),(7550,7910)]):
             shorter = captions.compact_recognition(speech, {"path":"speech", "seconds":14})
         self.assertGreater(len(shorter), len(speech))
-        self.assertEqual("".join(cue["text"] for cue in shorter[:-1]), sounds)
+        self.assertEqual("".join(cue["text"] for cue in shorter[:-1]), sounds.replace("，", "").rstrip("。"))
+        self.assertTrue(all(len(cue["text"]) <= captions.CAPTION_LENGTH for cue in shorter))
         self.assertEqual(shorter[0]["start"], 1.2)
         self.assertEqual(shorter[-2]["end"], 12.6)
         self.assertEqual(shorter[-1], speech[-1])

@@ -34,6 +34,7 @@ RUN pip install --no-cache-dir -r /tmp/requirements-oidc.txt
 
 COPY . .
 RUN python "微课程生产工作流/scripts/workflow_version.py" verify --scope microcourse \
+    && python "微课程生产工作流/短视频工作台/server.py" --help >/dev/null \
     && install -d -o node -g node "/opt/studio/短视频工作台项目" "/opt/studio/资产库"
 
 USER node

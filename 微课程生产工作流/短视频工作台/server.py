@@ -1,7 +1,10 @@
 """Local short-video workbench. Start with python server.py."""
 import argparse
 import base64
+from contextvars import copy_context
 from copy import deepcopy
+from functools import lru_cache
+from io import BytesIO
 import errno
 import hashlib
 from html import escape
@@ -23,15 +26,23 @@ from urllib.parse import parse_qs, urlencode, urlsplit
 import webbrowser
 
 import model as m
+from studio_tools import StudioTools
+import mg_styles
+import character_skills
 import session_memory
 import providers
+import dictation_correction
 import production as flow
 import chat_input
+import chat_images
 import conversation as chat
+import visual_chat
 import edits
 import episodes
 import motion_assets
+import motion_templates
 import jobs
+from asset_uploads import AssetUploads, PART_BYTES
 from media_jobs import AccountMediaJobs, MediaJobs, required_assets
 import pxb_auth
 from pxb_identity import LoginError, TenantActivationRequired, workspace
@@ -39,18 +50,30 @@ from workspaces import Workspaces, Forbidden, PERSONAL
 import collaboration
 import version_history as versions
 import template_design
+import pptx_templates
+import ppt_design
 import video_recreate
+import mg_style_samples
+import visual_assets
 
-STATIC = {"index.html", "home.html", "home.js", "home.css", "studio.js", "studio.css", "scene.js",
+PAGES = {"/": "home.html", "/home.html": "home.html", "/editor": "index.html", "/index.html": "index.html"}
+STATIC = {"home.js", "home.css", "studio.js", "studio.css", "scene.js", "code-art.js", "crop-match.js",
           "scene.css", "range.js", "video-import.js", "web-paths.js", "template-import.js", "template-builder.js", "template-builder.css",
-          "collaboration-ui.js", "collaboration.css", "asset-library.js", "components/generative-ui.js"}
+          "motion-template-ui.js",
+          "collaboration-ui.js", "collaboration.css", "asset-library.js", "components/generative-ui.js",
+          "components/dictation.js", "components/voice-input.js", "components/icons.js",
+          "components/taoke.png", "components/workspace.js", "workspace.css", "editor-theme.css",
+          "vendor/taste/motion/motion.css", "vendor/taste/motion/motion.js",
+          "vendor/taste/moments/moments.js", "vendor/taste/moments/lib.js",
+          "vendor/taste/moments/letters-assemble/moment.css", "vendor/taste/moments/letters-assemble/moment.js"}
 LOCK = threading.RLock()
 ACTIVE_STEPS = {}
+STEP_ERRORS = {}
 ACTIVE_IMPORTS = set()
 STEP_PROGRESS = {
     ("script", "draft"): ("生成口播稿", ("整理需求与引用资料", "正在撰写口播稿", "保存口播稿")),
     ("audio", "synthesize"): ("生成配音", ("读取已确认的口播稿", "语音服务正在合成配音", "保存试听音频")),
-    ("timing", "draft"): ("准备字幕", ("读取已确认的配音", "生成或校验字幕时间", "保存字幕和切镜点")),
+    ("timing", "draft"): ("准备字幕", ("读取已确认的配音", "生成或校验字幕时间", "保存校时结果")),
     ("storyboard", "draft"): ("生成文字分镜", ("整理已确认的时间轴", "正在编写文字分镜", "保存分镜草稿")),
     ("storyboard", "approve"): ("准备分镜素材", ("按分镜匹配项目资产库", "生成缺少的图片", "保存图层素材和入库结果")),
     ("roles", "prepare"): ("准备分镜素材", ("按分镜匹配项目资产库", "生成缺少的图片", "保存图层素材和入库结果")),
@@ -58,14 +81,28 @@ STEP_PROGRESS = {
 }
 LOOPBACK = "127.0.0.1"
 START_PORT = 8766
+
+
+def workbench_build():
+    digest = hashlib.sha256()
+    sources = {path.name for path in m.HERE.glob("*.py") if not path.name.startswith("test_")}
+    sources.update(STATIC, PAGES.values(), ("login.html", "mg-style-packs.json", "code-styles.json"))
+    for name in sorted(sources):
+        digest.update(name.encode("utf-8"))
+        digest.update(hashlib.sha256((m.HERE / name).read_bytes()).digest())
+    return digest.hexdigest()[:16]
+
+
 HEALTH = {
     "service": "taoke-studio",
     "workspace": hashlib.sha256(os.fsencode(os.path.normcase(m.ROOT))).hexdigest(),
+    "build": workbench_build(),
 }
+UI_PREFIX = f"/ui/{HEALTH['build']}/"
 
 
-def configured_public_origin():
-    origin = os.environ.get("STUDIO_PUBLIC_ORIGIN", "").strip()
+def configured_public_origin(name="STUDIO_PUBLIC_ORIGIN", default=""):
+    origin = os.environ.get(name, default).strip()
     if not origin:
         return None
     try:
@@ -76,7 +113,12 @@ def configured_public_origin():
             return origin
     except ValueError:
         pass
-    raise OSError("STUDIO_PUBLIC_ORIGIN 必须是 HTTPS 来源，可带端口，不能带路径、查询参数或登录信息。")
+    raise OSError(f"{name} 必须是 HTTPS 来源，可带端口，不能带路径、查询参数或登录信息。")
+
+
+def service_health(settings):
+    return {**HEALTH, "auth_mode": "pxb_oidc" if settings else "local",
+            "auth_origin": settings.origin if settings else None}
 
 
 def configured_lan_host():
@@ -99,8 +141,12 @@ def configured_lan_host():
 
 class StudioServer(ThreadingHTTPServer):
     allow_reuse_address = os.name != "nt"
+    # Avoid refusing navigation and upload connections during a burst of
+    # module or poster requests. This is the listen backlog, not a worker pool.
+    request_queue_size = max(128, ThreadingHTTPServer.request_queue_size)
 
     def __init__(self, address, handler):
+        self.uploads = AssetUploads()
         public_origin = configured_public_origin()
         self.https_hosts = set()
         if public_origin:
@@ -123,6 +169,9 @@ class StudioServer(ThreadingHTTPServer):
             self.http_hosts.add(lan_host)
         try:
             settings = pxb_auth.Settings.from_environment(public_origin)
+            self.health = service_health(settings)
+            team_origin = configured_public_origin("STUDIO_TEAM_ORIGIN", "https://vibe-course.91pxb.com") if not settings else None
+            self.team_login = team_origin + "/" if team_origin else None
             self.auth = pxb_auth.Auth(settings, m.DATA) if settings else None
             self.collab = collaboration.Collaboration(Workspaces(self.auth.store) if self.auth else None, LOCK, ACTIVE_STEPS)
             self.jobs = AccountMediaJobs(m.DATA, LOCK) if self.auth else MediaJobs(m.DATA, LOCK)
@@ -134,6 +183,10 @@ class StudioServer(ThreadingHTTPServer):
         if os.name == "nt":
             self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
         super().server_bind()
+
+    def server_close(self):
+        super().server_close()
+        self.uploads.close()
 
     def serve_forever(self, poll_interval=.5):
         stop = threading.Event()
@@ -149,14 +202,43 @@ class StudioServer(ThreadingHTTPServer):
 def library(index, folder=flow.DEFAULT, *, applied=None):
     result = {key: flow.builtin_template(folder, index, key) for key in flow.BUILTIN_TEMPLATES}
     for path in (m.data_dir() / "templates").glob("*.json"):
-        item = m.read_json(path)
-        if item.get("folder", flow.DEFAULT) == folder:
+        item = flow.workspace_template(m.read_json(path), folder)
+        if item.get("_original_id", item["id"]) not in flow.IMMUTABLE_TEMPLATES:
             result[item["id"]] = item
     return {key: item for key, item in result.items() if not item.get("archived") or key == applied}
 
 
 def template_list(index, folder):
     return [flow.template_summary(item) for item in library(index, folder).values()]
+
+
+def template_materials(item, index):
+    """Resolve only the referenced media. Reading a cover or editing a template never imports files."""
+    if not item or item["id"] in flow.IMMUTABLE_TEMPLATES:
+        return {}
+    missing = {key for key in required_assets(item["project"])
+               if key not in index or index[key].get("library_hidden")}
+    if not missing:
+        return {}
+    files = {key: m.find_asset(key) for key in missing}
+    if any(not row or not row["path"].is_file() for row in files.values()):
+        raise ValueError("模板引用的素材已丢失，请先修复模板")
+    return files
+
+
+def use_template_assets(folder, item, index):
+    materials = template_materials(item, index)
+    if not materials:
+        return {}
+    info = flow.folder_info(folder)
+    owned = set(info["assets"]) | info.get("visual_assets", {}).keys()
+    # Do not reinstate intentionally hidden files, or mirror the source directory tree.
+    added = materials.keys() - owned
+    if added:
+        flow.add_assets(folder, sorted(added))
+    scoped = flow.scoped_index(folder, materials)
+    index.update(scoped)
+    return {key: scoped[key] for key in added if key in scoped}
 
 
 def open_editable_video(folder, source, subtitle="", *, force=False, report=None):
@@ -240,12 +322,16 @@ def wan_project(value):
 
 
 def production_step(data, folder, index=None, *, actor=None, authorize=None):
-    video = data["id"]
+    video = flow.key(data["id"])
+    key = m.data_dir(), video
+    request_id = flow.key(data["request_id"]) if data.get("background") is True else ""
     with LOCK:
         state = flow.read_state(video)
         if not state or state["folder"] != folder or state["version"] != data["version"]:
             raise ValueError("操作对应的是旧版本，请刷新当前视频对话")
-        if (m.data_dir(), video) in ACTIVE_STEPS:
+        if key in ACTIVE_STEPS:
+            if request_id and ACTIVE_STEPS[key].get("step_request") == request_id:
+                return {"accepted": request_id}
             raise ValueError("此视频有一步正在处理，请等待结果")
         original = m.read_json(active_project_path(video))
         history = versions.History()
@@ -254,61 +340,125 @@ def production_step(data, folder, index=None, *, actor=None, authorize=None):
         action = data["action"]
         title, phases = STEP_PROGRESS.get((stage, action), ("更新制作阶段", ("核对提交内容", "保存阶段结果")))
         active = {"title": title, "step": 0, "total": len(phases), "detail": phases[0]}
-        ACTIVE_STEPS[m.data_dir(), video] = active
+        if request_id:
+            STEP_ERRORS.pop((key, request_id), None)
+            active["step_request"] = request_id
+        ACTIVE_STEPS[key] = active
+
+    def execute():
+        try:
+            return _complete_step(data, state, original, history, active, phases, index, actor, authorize)
+        except Exception as exc:
+            if not request_id:
+                raise
+            logging.warning("Production step %s failed (%s)", request_id, type(exc).__name__)
+            detail = (str(exc) if isinstance(exc, ValueError) and not isinstance(exc, UnicodeError)
+                      else "制作步骤未完成，请检查素材或服务器日志后重试。")
+            with LOCK:
+                STEP_ERRORS[key, request_id] = detail[:500]
+                if len(STEP_ERRORS) > 256:
+                    STEP_ERRORS.pop(next(iter(STEP_ERRORS)))
+        finally:
+            with LOCK:
+                ACTIVE_STEPS.pop(key, None)
+
+    if not request_id:
+        return execute()
+    # Keep the authenticated workspace context and recheck edit rights at commit.
+    try:
+        threading.Thread(target=copy_context().run, args=(execute,), daemon=True).start()
+    except RuntimeError:
+        with LOCK:
+            ACTIVE_STEPS.pop(key, None)
+        raise ValueError("暂时无法启动制作任务，请稍后重试") from None
+    return {"accepted": request_id}
+
+
+def _complete_step(data, state, original, history, active, phases, index, actor, authorize):
+    video, folder, stage, action = state["id"], state["folder"], state["stage"], data["action"]
 
     def report(step, detail=None):
         with LOCK:
             active.update(step=step, detail=detail or phases[step])
 
-    try:
-        needs_assets = (
-            (stage, action) == ("audio", "attach")
-            or (stage, action) == ("audio", "synthesize") and data.get("reuse") is True
-            and (state["drafts"].get("audio") or state.get("prior_approvals"))
-            or stage in {"timing", "storyboard", "roles"} and action != "return"
-            or stage in flow.COURSE_INTAKE and action != "return"
-            or (stage, action) == ("script", "draft") and (data.get("refs") or data.get("template") or state.get("guided_course"))
-        )
-        if index is None:
-            index = flow.scoped_index(folder, m.asset_index()) if needs_assets else {}
-        needs_template = data.get("template")
-        if stage == "roles" and action == "approve":
-            needs_template = state.get("template") if state.get("guided_course", {}).get("template_confirmed") else data.get("template", state.get("template"))
-        needs_library = stage == "template" and action == "choose-template" and data.get("auto") is True
-        templates = library(index, folder, applied=state.get("template")) if (
-            needs_library or needs_template and stage in {"template", "script", "roles"}) else {}
-        generated = {}
-        updated, project = flow.transition(state, data, index, templates, project=original,
-                                           progress=report, on_assets=generated.update)
-        report(len(phases) - 1)
-        result = {"state": updated, "project": project}
-        with LOCK:
-            if authorize:
-                authorize()
-            current = flow.read_state(video)
-            if current["version"] != state["version"]:
-                raise ValueError("处理期间制作阶段已更新，请刷新当前视频对话")
-            if "messages" in current:
-                updated["messages"] = current["messages"]
-            if updated["stage"] == "edit" and state["stage"] != "edit":
-                if m.read_json(project_path(video)) != original:
-                    raise ValueError("处理期间工程已更新，请刷新后再确认")
-            if generated:
-                flow.add_visual_assets(folder, generated)
-                result["assets"] = [m.public_asset(index[asset]) for asset, info in generated.items() if info["reusable"]]
-            if updated["stage"] == "edit" and state["stage"] != "edit":
-                m.save_json(project_path(video), project)
-            if state["stage"] == "audio" and data["action"] == "synthesize":
-                asset_id = updated["drafts"]["audio"]["asset"]
-                flow.add_assets(folder, [asset_id])
-                if item := m.find_asset(asset_id):
-                    result["asset"] = m.public_asset(item)
-            m.save_json(flow.meta_path(video), updated)
-            history.record(video, m.read_json(project_path(video)), updated, actor)
-        return result
-    finally:
-        with LOCK:
-            ACTIVE_STEPS.pop((m.data_dir(), video), None)
+    needs_assets = (
+        (stage, action) == ("audio", "attach")
+        or (stage, action) == ("audio", "synthesize") and data.get("reuse") is True
+        and (state["drafts"].get("audio") or state.get("prior_approvals"))
+        or stage in {"timing", "storyboard", "roles"} and action != "return"
+        or stage in flow.COURSE_INTAKE and action != "return" or action == "choose-template"
+        or (stage, action) == ("script", "draft") and (data.get("refs") or data.get("template") or state.get("guided_course"))
+    )
+    if index is None:
+        index = flow.scoped_index(folder, m.asset_index()) if needs_assets else {}
+    needs_template = data.get("template")
+    if stage == "roles" and action == "approve":
+        needs_template = state.get("template") if state.get("guided_course", {}).get("template_confirmed") else data.get("template", state.get("template"))
+    needs_library = (action == "choose-template" or
+                     bool(state.get("template")) and (stage in {"storyboard", "roles"} or
+                     action == "approve" and stage in {"script", "timing"}))
+    templates = library(index, folder, applied=state.get("template")) if (
+        needs_library or needs_template and stage in {"template", "script", "roles"}) else {}
+    project_index = index
+    chosen = needs_template if isinstance(needs_template, str) else state.get("template")
+    design = templates.get(chosen)
+    if design:
+        index = {**index, **template_materials(design, index)}
+    if action == "choose-template" and stage == "template" and state.get("guided_course"):
+        lines = versions.context_messages(state, existing_messages(state))
+        artifacts = [(line, line["artifact"]) for line in reversed(lines) if line.get("artifact")]
+        flow.use_course_result(state, index, *chat_input.course_result(artifacts, index))
+    generated = {}
+    updated, project = flow.transition(state, data, index, templates, project=original,
+                                       progress=report, on_assets=generated.update)
+    if active.get("step_request"):
+        updated["events"][-1]["step_request"] = active["step_request"]
+    report(len(phases) - 1)
+    result = {"state": updated, "project": project}
+    with LOCK:
+        if authorize:
+            authorize()
+        current = flow.read_state(video)
+        if current["version"] != state["version"]:
+            raise ValueError("处理期间制作阶段已更新，请刷新当前视频对话")
+        if "messages" in current:
+            updated["messages"] = current["messages"]
+            if current["messages"] and updated["events"][-1].get("selections"):
+                updated["events"][-1]["after_message"] = current["messages"][-1]["id"]
+        latest_project = m.read_json(project_path(video))
+        # The sidebar can rename the conversation while the transition is running.
+        if updated["stage"] == "edit" and state["stage"] != "edit":
+            if latest_project != {**original, "name": latest_project["name"]}:
+                raise ValueError("处理期间工程已更新，请刷新后再确认")
+        if latest_project["name"] != original["name"]:
+            project = result["project"] = {**project, "name": latest_project["name"]}
+        selected = templates.get(updated.get("template", chosen))
+        if selected:
+            linked = use_template_assets(folder, selected, project_index)
+            if linked:
+                result["assets"] = [m.public_asset(item) for item in linked.values()]
+        if generated:
+            flow.add_visual_assets(folder, generated)
+            result.setdefault("assets", []).extend(m.public_asset(index[asset]) for asset, info in generated.items()
+                                                   if info["reusable"])
+        if updated["stage"] == "edit" and state["stage"] != "edit":
+            m.save_json(project_path(video), project)
+        if state["stage"] == "audio" and data["action"] == "synthesize":
+            asset_id = updated["drafts"]["audio"]["asset"]
+            flow.add_assets(folder, [asset_id])
+            if item := m.find_asset(asset_id):
+                result["asset"] = m.public_asset(item)
+        m.save_json(flow.meta_path(video), updated)
+        history.record(video, m.read_json(project_path(video)), updated, actor)
+        if "_portrait" in updated:
+            result["state"] = session_memory.public_state(updated)
+        result["change"] = versions.last_changes(video)
+        if action == "approve" and stage in {"storyboard", "roles"}:
+            try:
+                session_memory.record_design(updated, project, templates)
+            except OSError:
+                logging.warning("Could not save project design memory for video %s", video)
+    return result
 
 
 def assistant_line(value, reply_to=""):
@@ -375,6 +525,7 @@ def chat_turn(data, folder, media_jobs, *, actor=None, authorize=None):
     refs = m.entries(data.get("refs", []), 12)
     if any(not isinstance(asset, str) for asset in refs):
         raise ValueError("引用编号无效")
+    refs = [motion_templates.canonical_id(ref) for ref in refs]
     message = {"role": "user", "id": request_id, "text": text.strip(), "refs": list(dict.fromkeys(refs))}
     for key in ("action", "source", "approval", "clarification_reply"):
         if data.get(key):
@@ -382,6 +533,10 @@ def chat_turn(data, folder, media_jobs, *, actor=None, authorize=None):
     if message.get("action") == "confirm-requirements":
         message["requirements"] = chat_input.requirement_values(data.get("requirements"))
         message["text"] = chat_input.requirement_brief(message["requirements"])
+    if message.get("action") in ("storyboard-template-pick", "ppt-source-pick"):
+        message["template_choice"] = m.string(data.get("template_choice"), 80)
+    if message.get("action") in ("select-template", "save-template") and data.get("ppt_options") is not None:
+        message["ppt_options"] = m.ppt_options(data["ppt_options"])
     if message.get("action") == "save-captions":
         changes = m.entries(data.get("cue_edits", []), 1000)
         positions = set()
@@ -409,6 +564,8 @@ def chat_turn(data, folder, media_jobs, *, actor=None, authorize=None):
             if not isinstance(track, str) or not re.fullmatch(r"(?:layer|group):[A-Za-z0-9_-]{1,64}", track):
                 raise ValueError("画布图层无效")
             message["frame"]["track"] = track
+        if frame.get("matched_crop") is True and len(refs) == 1 and data.get("scope"):
+            message["frame"]["matched_crop"] = True
     if (scope := data.get("scope")) is not None:
         if not isinstance(scope, dict):
             raise ValueError("时间线选区无效")
@@ -436,6 +593,11 @@ def chat_turn(data, folder, media_jobs, *, actor=None, authorize=None):
                 if kind == "audio":
                     track = "audio:" + identity
             message["scope"].update(clip=selected_clip, tracks=[track])
+        if (area := scope.get("area")) is not None:
+            if (not isinstance(area, dict) or clip or message["scope"].get("tracks") != ["main"]
+                    or not isinstance(area.get("shot"), str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", area["shot"])):
+                raise ValueError("请在当前镜头内重新框选")
+            message["scope"]["area"] = {"shot": area["shot"], **m.canvas_box(area)}
     if not (message["text"] or refs):
         raise ValueError("请输入消息或添加资料")
     with LOCK:
@@ -449,13 +611,16 @@ def chat_turn(data, folder, media_jobs, *, actor=None, authorize=None):
             raise ValueError("对话不属于当前项目")
         history = existing_messages(current)
         duplicate = next((line for line in history if line["id"] == request_id), None)
+        if duplicate and duplicate.get("refs"):
+            duplicate = {**duplicate, "refs": [motion_templates.canonical_id(ref) for ref in duplicate["refs"]]}
         comparable = {"id", "role", "text", "refs", "action", "source", "approval", "clarification_reply",
-                      "voice", "scope", "frame", "requirements", "cue_edits"}
+                      "voice", "scope", "frame", "requirements", "cue_edits", "ppt_options", "template_choice"}
         if duplicate and (duplicate.get("note") or any(duplicate.get(key) != message.get(key) for key in comparable)
                           or (actor and duplicate.get("author_id", actor["user_id"]) != actor["user_id"])):
             raise ValueError("这条消息的请求编号已在使用")
         if duplicate and any(line.get("reply_to") == request_id for line in history):
-            return {"state": session_memory.public_state(current), "project": original, "assets": []}
+            return {"state": session_memory.public_state(current), "project": original,
+                    "change": versions.last_changes(video), "assets": []}
         if current["version"] != data["version"]:
             raise ValueError("对话已更新，请刷新后再发送")
         if (m.data_dir(), video) in ACTIVE_STEPS:
@@ -464,10 +629,15 @@ def chat_turn(data, folder, media_jobs, *, actor=None, authorize=None):
                   "step": 0, "total": 3, "detail": "正在判断这条消息的用途"}
         index = flow.scoped_index(folder, m.asset_index())
         applied = current.get("template")
-        needs_templates = channel == "main" or applied or message.get("action") in chat_input.OPTIONS or any(ref not in index for ref in refs)
+        needs_templates = (channel == "main" or applied or message.get("action") in chat_input.OPTIONS
+                           or message.get("action") in visual_chat.CONTROLS or any(ref not in index for ref in refs))
         templates = library(index, folder, applied=applied) if needs_templates else {}
         if any(ref not in index and ref not in templates for ref in refs):
             raise ValueError("引用素材不属于当前项目")
+        project_index = index.copy()
+        for ref in [*refs, applied, message.get("template_choice")]:
+            if isinstance(ref, str) and ref in templates:
+                index.update(template_materials(templates[ref], index))
         history = [line for line in history if line["id"] != request_id]
         revisions = versions.History()
         before_version = revisions.ensure(video, original, main or (current if channel == "main" else {}))
@@ -487,12 +657,18 @@ def chat_turn(data, folder, media_jobs, *, actor=None, authorize=None):
 
     try:
         project = deepcopy(original)
-        added, visuals, interim = {}, {}, []
+        added, visuals, interim, resolved_choice = {}, {}, [], {}
+        tools = StudioTools(report, project_index, current)
         memory_action = session_memory.memory_command(message["text"]) if not message.get("action") else None
+        # Only the main project owns casting and rendering decisions. Both chats share the same pending card.
+        owner = deepcopy(main) if channel == "editor" and main else current
         try:
-            reply = {} if memory_action else chat.run(current, project, message, context, index, templates, report=report,
+            reply = {} if memory_action else chat.run(current, project, message, context, index, templates, report=report, tools=tools,
                         on_asset=lambda item: added.update({item["id"]: item}),
-                        on_visual=visuals.update, on_result=interim.append, base=fingerprint(original))
+                        on_visual=visuals.update, on_result=interim.append, on_choice=resolved_choice.update,
+                        base=fingerprint(original), review_state=owner)
+            if not reply.get("error") and owner is current and current.get("stage") in ("storyboard", "roles"):
+                visual_chat.check_stage(current)
             if plan := reply.get("_video_import"):
                 reply = chat_import_reply(plan, message, folder, index, media_jobs, report, actor=actor, authorize=authorize)
         except (ValueError, OSError, KeyError, TypeError, ImportError, subprocess.SubprocessError) as exc:
@@ -505,6 +681,8 @@ def chat_turn(data, folder, media_jobs, *, actor=None, authorize=None):
             saved = flow.read_chat(video, channel)
             if saved["version"] != current["version"]:
                 raise ValueError("处理期间对话发生了更新")
+            if owner is not current and owner != main and flow.read_state(video)["version"] != main["version"]:
+                raise ValueError("处理期间制作阶段已更新，请重新选择。")
             current["messages"] = saved["messages"]
             if saved.get("preview") and not (current.get("guided_course") and current["stage"] != "edit"):
                 current["preview"] = saved["preview"]
@@ -518,35 +696,61 @@ def chat_turn(data, folder, media_jobs, *, actor=None, authorize=None):
                 flow.add_assets(folder, list(added))
             if visuals:
                 flow.add_visual_assets(folder, visuals)
+            latest_project = m.read_json(project_path(video))
+            same_timeline = latest_project == {**original, "name": latest_project["name"]}
+            renamed = same_timeline and latest_project != original
             artifact = reply.get("artifact")
             if artifact and artifact["kind"] == "template-saved":
                 values = reply.pop("_template")
                 try:
-                    artifact.update(flow.save_template(folder, values["name"], values["project"], index))
+                    artifact.update(flow.save_template(folder, values["name"], values["project"], index,
+                                                       animated=values.get("animated", False)))
                 except (ValueError, OSError) as exc:
                     reply = chat.answer(str(exc) if isinstance(exc, ValueError) else "无法写入模板库", error=True)
                     artifact = None
             if artifact and artifact["kind"] == "video-edit":
-                artifact["base"] = fingerprint(original)
+                artifact["base"] = fingerprint(latest_project if renamed else original)
+                if renamed:
+                    artifact["project"]["name"] = latest_project["name"]
                 if m.is_team_workspace():
-                    artifact.update(base_video=video, base_version=before_version)
+                    base_version = revisions.ensure(video, latest_project, saved) if renamed else before_version
+                    artifact.update(base_video=video, base_version=base_version)
+            if renamed and artifact and artifact["kind"] == "visual-targets":
+                artifact["base"] = fingerprint(latest_project)
             if artifact and artifact["kind"] == "template-selected":
                 selection = reply.pop("_template_selection")
-                project = m.read_json(project_path(video))
-                if project != original:
+                project = latest_project
+                if not same_timeline:
                     reply = chat.answer("工程已更新，请在当前版本重新选择模板。", error=True)
                 else:
-                    project = m.normalize_project({**project, "ratio": selection["ratio"]}, index)
+                    design = {**project, "ratio": selection["ratio"]}
+                    if selection["id"] in mg_styles.STYLES:
+                        design["mg_style"] = selection["id"]
+                    else:
+                        design.pop("mg_style", None)
+                    project = m.normalize_project(design, index)
                     m.save_json(project_path(video), project)
-                    current["template"] = selection["id"]
+                    if current.get("guided_course"):
+                        flow.choose_course_template(current, selection["id"], templates, selection["ratio"])
+                    else:
+                        current.pop("ppt_binding", None)
+                        current["template"] = selection["id"]
+            if not reply.get("error") and current.get("template") in templates:
+                attached = use_template_assets(folder, templates[current["template"]], project_index)
+                added.update(attached)
+                index.update(attached)
             if artifact and artifact["kind"] == "applied-edit":
                 candidate = reply.pop("_candidate")
-                project = m.read_json(project_path(video))
+                project = latest_project
+                base = original if renamed else project
                 version_matches = (not candidate.get("base_video") or
-                    (candidate["base_video"] == video and candidate["base_version"] == revisions.ensure(video, project, saved)))
-                if fingerprint(project) == candidate["base"] and version_matches:
+                    (candidate["base_video"] == video and candidate["base_version"] == (
+                        before_version if renamed else revisions.ensure(video, project, saved))))
+                if fingerprint(base) == candidate["base"] and version_matches:
                     refreshed = flow.scoped_index(folder, m.asset_index())
                     revised = m.normalize_project(candidate["project"], refreshed)
+                    if renamed:
+                        revised["name"] = project["name"]
                     if revised != project:
                         current["last_edit"] = {"base": fingerprint(revised), "project": project,
                                                 "direction": reply.pop("_edit_direction", "undo-edit")}
@@ -556,12 +760,14 @@ def chat_turn(data, folder, media_jobs, *, actor=None, authorize=None):
                 elif project != candidate["project"] or not version_matches:
                     reply = chat.answer("时间线已经更新，请基于当前版本重新生成修改提案。", error=True)
             if artifact and artifact["kind"] == "video":
-                if m.read_json(project_path(video)) != original:
-                    project = m.read_json(project_path(video))
+                if not same_timeline:
+                    project = latest_project
                     current["drafts"], current["stage"] = saved["drafts"], saved["stage"]
                     reply = chat.answer("处理期间时间线已更新。请用当前工程重新渲染。", error=True)
                 else:
-                    if project != original:
+                    if renamed:
+                        project["name"] = latest_project["name"]
+                    if project != latest_project:
                         m.save_json(project_path(video), project)
                     try:
                         job = media_jobs.export(project, index, release_version(), scope=video)
@@ -572,8 +778,28 @@ def chat_turn(data, folder, media_jobs, *, actor=None, authorize=None):
                         reply = chat.answer(reason, artifact, error=True)
             else:
                 project = m.read_json(project_path(video))
+            if reply.get("error") and owner is current:
+                for field in ("visual_review", "_portrait", "visual_requirements"):
+                    if field in saved:
+                        current[field] = saved[field]
+                    else:
+                        current.pop(field, None)
+                if artifact and artifact["kind"] == "applied-edit":
+                    current["drafts"] = saved["drafts"]
+            if owner is not current and owner != main and not reply.get("error"):
+                owner["version"] += 1
+                if artifact and artifact["kind"] == "applied-edit":
+                    owner.pop("preview", None)
+                m.save_json(flow.meta_path(video), owner)
+                current.pop("visual_review", None)
+                if owner.get("visual_review"):
+                    current["visual_review"] = owner["visual_review"]
             if not memory_action and not reply.get("error"):
                 session_memory.observe(current, message)
+            authored = next(line for line in current["messages"] if line["id"] == request_id)
+            if resolved_choice and (not reply.get("error") or any(not item.get("error") for item in interim)):
+                authored["resolved_choice"] = resolved_choice
+            tools.attach(reply)
             response_lines = [{**assistant_line(item, request_id), **collaboration.who(actor)} for item in [*interim, reply]]
             current["messages"].extend(response_lines)
             session_memory.checkpoint(current, versions.context_messages(current, current["messages"]))
@@ -581,12 +807,12 @@ def chat_turn(data, folder, media_jobs, *, actor=None, authorize=None):
             actual_project = m.read_json(project_path(video))
             version_state = current if channel == "main" else flow.read_state(video) or {}
             after_version = revisions.record(video, actual_project, version_state, actor, message=request_id)
-            authored = next(line for line in current["messages"] if line["id"] == request_id)
             for line in [authored, *response_lines]:
                 line.update(before_version=before_version, after_version=after_version)
             m.save_json(state_path, current)
+            change = versions.last_changes(video)
         return {"state": session_memory.public_state(current), "project": project,
-                "change": versions.last_changes(video), "assets": [
+                "change": change, "assets": [
             *[m.public_asset(item) for item in added.values()],
             *[m.public_asset(index[asset]) for asset, info in visuals.items() if info["reusable"]],
         ]}
@@ -602,6 +828,22 @@ def release_version():
     if not ok:
         raise ValueError(message)
     return workflow_version.read_manifest()["scopes"]["microcourse"]["version"]
+
+
+@lru_cache(maxsize=128)
+def image_thumbnail(path, modified):
+    """Cache only small previews, after checking access to the original."""
+    from PIL import Image, ImageOps
+    try:
+        with Image.open(path) as image:
+            if image.width * image.height > Image.MAX_IMAGE_PIXELS:
+                raise ValueError("图片像素过大，无法预览")
+            image.thumbnail((112, 112))
+            preview = BytesIO()
+            ImageOps.exif_transpose(image).convert("RGBA").save(preview, format="PNG")
+            return preview.getvalue()
+    except (OSError, Image.DecompressionBombError) as error:
+        raise ValueError("无法生成缩略图") from error
 
 
 class StudioHandler(BaseHTTPRequestHandler):
@@ -630,8 +872,12 @@ class StudioHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         for cookie in cookies:
             self.send_header("Set-Cookie", cookie)
-        self.end_headers()
-        self.wfile.write(body)
+        try:
+            self.end_headers()
+            self.wfile.write(body)
+        except (ConnectionAbortedError, BrokenPipeError, ConnectionResetError):
+            # A cancelled dictation request can disconnect while its model is running.
+            self.close_connection = True
 
     def send_file(self, path, mime=None, download=False):
         size = path.stat().st_size
@@ -681,6 +927,14 @@ class StudioHandler(BaseHTTPRequestHandler):
             self.send_header("Set-Cookie", cookie)
         self.end_headers()
 
+    def html(self, content, status=200):
+        body = content.encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
     def login_page(self, next_path="/", message="", status=200, *, activation_required=False):
         settings = self.server.auth.settings
         labels = {"platform": "使用培训宝登录", "learner": "培训宝学员登录", "admin": "企业管理员登录"}
@@ -696,19 +950,19 @@ class StudioHandler(BaseHTTPRequestHandler):
             entrances.append(f'<a class="login-button" href="{url}">{label}</a>')
         template = (m.HERE / "login.html").read_text(encoding="utf-8")
         notice = f'<p class="login-error" role="alert">{escape(message)}</p>' if message else ""
-        body = template.replace("{{notice}}", notice).replace("{{entrances}}", "\n".join(entrances)).encode()
-        self.send_response(status)
-        self.send_header("Content-Type", "text/html; charset=utf-8")
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
+        self.html(template.replace("{{notice}}", notice).replace("{{entrances}}", "\n".join(entrances)), status)
 
     def oidc_request(self, path, query):
         auth = self.server.auth
-        next_path = query.get("next", ["/"])[0]
+        next_path = pxb_auth.safe_next(query.get("next", ["/"])[0])
         try:
             if path == "/login":
-                self.login_page(next_path)
+                if auth.session(self.headers):
+                    self.redirect(auth.settings.origin + next_path)
+                elif query.get("manual") == ["1"]:
+                    self.login_page(next_path)
+                else:
+                    self.redirect(auth.settings.origin + pxb_auth.LOGIN + "?" + urlencode({"next": next_path}))
             elif path == pxb_auth.LOGIN:
                 location, cookie = auth.begin(self.headers, next_path, query.get("entry", [""])[0])
                 self.redirect(location, cookies=(cookie,))
@@ -766,13 +1020,14 @@ class StudioHandler(BaseHTTPRequestHandler):
         return None
 
     def do_GET(self):
-        if not self.valid_host(self.headers.get("Host", "").lower()):
+        host = self.headers.get("Host", "").lower()
+        if not self.valid_host(host):
             self.json({"error": "请通过配置的工作台地址打开"}, 403)
             return
         url = urlsplit(self.path)
         path = url.path
         if path == "/api/health":
-            self.json(HEALTH)
+            self.json(self.server.health)
             return
         auth = self.server.auth
         self.account = None
@@ -784,9 +1039,12 @@ class StudioHandler(BaseHTTPRequestHandler):
         if self.account and self.headers.get("X-Studio-CSRF") and not auth.matches_page(self.headers, self.account):
             self.account = None
         if not self.account:
-            if path in ("/", "/editor", "/home.html", "/index.html"):
-                next_path = pxb_auth.safe_next(self.path)
-                self.redirect(auth.settings.origin + "/login?" + urlencode({"next": next_path}))
+            if path in PAGES:
+                page = "/editor" if PAGES[path] == "index.html" else "/"
+                next_path = pxb_auth.safe_next(page + ("?" + url.query if url.query else ""))
+                if host in self.server.https_hosts:
+                    return self.oidc_request(pxb_auth.LOGIN, {"next": [next_path]})
+                self.redirect(auth.settings.origin + pxb_auth.LOGIN + "?" + urlencode({"next": next_path}))
             else:
                 self.json({"error": "请先使用培训宝登录"}, 401)
             return
@@ -796,6 +1054,11 @@ class StudioHandler(BaseHTTPRequestHandler):
         path = url.path
         query = parse_qs(url.query)
         try:
+            if path.startswith(UI_PREFIX):
+                asset = path.removeprefix(UI_PREFIX)
+                if asset not in STATIC and asset != "font.ttf":
+                    raise FileNotFoundError
+                path = "/" + asset
             if path in collaboration.READ:
                 with LOCK:
                     self.json(self.server.collab.read(path, parse_qs(url.query, keep_blank_values=True),
@@ -807,14 +1070,17 @@ class StudioHandler(BaseHTTPRequestHandler):
             elif path == "/api/workspace":
                 with LOCK:
                     folders = flow.overview(include_deleted=True)
-                    if self.space:
-                        changes = versions.last_changes()
-                        for folder in folders:
-                            for video in folder["videos"]:
-                                video["change"] = changes.get(video["id"])
-                    self.json({"folders": folders, "providers": providers.capabilities(), "voices": providers.voice_options(),
+                    changes = versions.last_changes()
+                    for folder in folders:
+                        for video in folder["videos"]:
+                            video["change"] = changes.get(video["id"])
+                    capabilities = dict(providers.capabilities())
+                    capabilities["dictation_correction"] = any(capabilities.get(key) for key in providers.TEXT_ORDER)
+                    self.json({"folders": folders, "providers": capabilities, "voices": providers.voice_options(),
                                "upload_limit": m.MAX_ASSET, "video_recreation_limit": m.MAX_SECONDS,
-                               "account": self.account_profile(), "space": self.space or PERSONAL})
+                               "course_section_limit": m.MAX_SECONDS,
+                               "account": self.account_profile(), "space": self.space or PERSONAL,
+                               "team_login": self.server.team_login})
             elif path == "/api/auth/members" and self.account:
                 if self.account["role"] != "admin":
                     self.json({"error": "只有企业管理员可以查看成员"}, 403)
@@ -823,6 +1089,11 @@ class StudioHandler(BaseHTTPRequestHandler):
             elif path == "/api/video-library":
                 with LOCK:
                     self.json({"videos": episodes.catalog(self.media), "max_sections": m.MAX_EPISODE_CHAPTERS})
+            elif path.startswith("/style-preview/"):
+                match = re.fullmatch(r"/style-preview/([a-z0-9-]+)\.(mp4|jpg)", path)
+                if not match or match[1] not in mg_styles.STYLES:
+                    raise FileNotFoundError
+                self.send_file(mg_styles.PREVIEW_DIR / (match[1]+"."+match[2]))
             elif path == "/api/template-cover":
                 with LOCK:
                     folder = query.get("folder", [flow.DEFAULT])[0]
@@ -830,7 +1101,18 @@ class StudioHandler(BaseHTTPRequestHandler):
                     if not item:
                         raise FileNotFoundError
                     project = item["project"]
-                    cover = {"ratio": project["ratio"], "scenes": project["scenes"][:1], "captions": []}
+                    first = project["scenes"][0]
+                    if opts := project.get("ppt_style"):
+                        page = opts["opening"] or opts["body"]
+                        first = next((s for s in project["scenes"] if s.get("ppt_page", {}).get("number") == page),
+                                     next((s for s in project["scenes"] if s.get("ppt_page", {}).get("role")
+                                           not in ("cover", "ending")), first))
+                        if opts["mode"] != "source" and first.get("ppt_page"):
+                            index = flow.scoped_index(folder, m.asset_index())
+                            index.update(template_materials(item, index))
+                            first = ppt_design.example(first, opts["mode"], "opening" if opts["opening"] else "body",
+                                                       project["ratio"], index)
+                    cover = {"ratio": project["ratio"], "scenes": [first], "captions": []}
                     if background := project.get("background"):
                         cover["background"] = background
                     self.json(cover)
@@ -840,9 +1122,22 @@ class StudioHandler(BaseHTTPRequestHandler):
                     info = flow.folder_info(folder)
                     info.pop("visual_assets", None)
                     index = flow.scoped_index(folder, m.asset_index())
+                    paths = set(info.get("asset_folders", ()))
+                    paths.update(path for item in index.values() for path in item.get("directories", ()) if path)
+                    info["directory_labels"] = {
+                        part: label or "文件夹 " + hashlib.sha256(part.encode()).hexdigest()[:5]
+                        for path in paths for part in path.split("/") if (label := m.display_label(part)) != part}
                     self.json({"folder": info,
-                               "assets": [m.public_asset(item) for item in index.values() if item.get("reusable") is not False],
+                               "assets": [m.public_asset(item) for item in index.values()
+                                          if m.in_library(item) or item.get("reusable") is not False],
                                "templates": template_list(index, folder)})
+            elif path == "/api/role-skills":
+                with LOCK:
+                    folder = query.get("folder", [flow.DEFAULT])[0]
+                    profiles = character_skills.index_profiles(flow.scoped_index(folder, m.asset_index()))
+                    self.json({"profiles": list(profiles.values()), "markdown": character_skills.skill_index(profiles)})
+            elif path.startswith("/api/asset-import/"):
+                self.json(self.media.archive_status(path.removeprefix("/api/asset-import/")))
             elif path in {"/api/production", "/api/production-progress"}:
                 with LOCK:
                     video = query["id"][0]
@@ -852,7 +1147,13 @@ class StudioHandler(BaseHTTPRequestHandler):
                     if progress and (progress.get("chat_channel", "main") != channel):
                         progress = None
                     if path == "/api/production-progress":
-                        self.json({"progress": progress})
+                        request_id = query.get("step_request", [""])[0]
+                        result = {"progress": progress}
+                        if request_id and channel == "main":
+                            error = STEP_ERRORS.get(((m.data_dir(), video), flow.key(request_id)))
+                            if error:
+                                result["step_error"] = error
+                        self.json(result)
                     else:
                         state = flow.read_chat(video, channel)
                         project = m.read_json(file)
@@ -865,9 +1166,17 @@ class StudioHandler(BaseHTTPRequestHandler):
             elif path == "/api/state":
                 with LOCK:
                     index = m.asset_index()
-                    projects = list_projects()
                     requested = query.get("project", [None])[0]
-                    selected = requested or (projects[0]["id"] if projects else "demo")
+                    requested_folder = query.get("folder", [None])[0] if not requested else None
+                    if requested_folder:
+                        flow.folder_info(requested_folder)
+                    projects = list_projects(requested_folder)
+                    if requested_folder and not projects:
+                        self.claim_editor()
+                        fresh, _ = flow.create_video(requested_folder, "自由剪辑", "16:9", production=False)
+                        selected = fresh["id"]
+                    else:
+                        selected = requested or (projects[0]["id"] if projects else "demo")
                     file = project_path(selected)
                     if not file.exists():
                         self.claim_editor()
@@ -886,8 +1195,9 @@ class StudioHandler(BaseHTTPRequestHandler):
                     index = flow.scoped_index(folder, index)
                     project = m.read_json(file)
                     self.json({"id": selected, "project": project, "projects": list_projects(folder),
-                               "folder": folder,
+                               "folder": folder, "upload_limit": m.MAX_ASSET,
                                "fingerprint": fingerprint(project),
+                               "character_controls": {"actions": character_skills.ACTIONS, "faces": character_skills.FACES},
                                "assets": [m.public_asset(item) for item in index.values()],
                                "templates": template_list(index, folder),
                                "providers": providers.capabilities(), "account": self.account_profile(),
@@ -908,6 +1218,14 @@ class StudioHandler(BaseHTTPRequestHandler):
                     return
                 if not item or item["kind"] not in ("图片", "音频", "视频"):
                     raise FileNotFoundError
+                if query.get("thumbnail") == ["1"] and item["kind"] == "图片" and item["path"].suffix.lower() != ".svg":
+                    preview = image_thumbnail(item["path"], item["path"].stat().st_mtime_ns)
+                    self.send_response(200)
+                    self.send_header("Content-Type", "image/png")
+                    self.send_header("Content-Length", str(len(preview)))
+                    self.end_headers()
+                    self.wfile.write(preview)
+                    return
                 self.send_file(item["path"], (m.IMAGE | m.AUDIO | m.VIDEO)[item["path"].suffix.lower()])
             elif match := re.fullmatch(r"/preview/([a-f0-9]{16})\.(mp4|jpg)", path):
                 if self.media.export_status(match[1])["status"] != "done":
@@ -919,8 +1237,11 @@ class StudioHandler(BaseHTTPRequestHandler):
                     raise FileNotFoundError
                 mime = "text/plain; charset=utf-8" if match[2].endswith(".log") else None
                 self.send_file(m.data_dir() / "exports" / match[1] / match[2], mime, download=match[2] != "render.log")
-            elif path in ("/", "/editor") or path[1:] in STATIC:
-                self.send_file(m.HERE / ({"/": "home.html", "/editor": "index.html"}.get(path, path[1:])))
+            elif path in PAGES:
+                page = (m.HERE / PAGES[path]).read_text(encoding="utf-8")
+                self.html(page.replace("{{ui}}", UI_PREFIX.lstrip("/")))
+            elif path[1:] in STATIC:
+                self.send_file(m.HERE / path[1:])
             else:
                 raise FileNotFoundError
         except FileNotFoundError:
@@ -936,7 +1257,10 @@ class StudioHandler(BaseHTTPRequestHandler):
         size = int(self.headers.get("Content-Length", 0))
         if not 0 < size <= limit:
             raise ValueError("请求为空或文件超出大小限制")
-        return self.rfile.read(size)
+        data = self.rfile.read(size)
+        if len(data) != size:
+            raise ValueError("文件传输中断，请重试上传。")
+        return data
 
     def do_POST(self):
         host = self.headers.get("Host", "").lower()
@@ -971,37 +1295,37 @@ class StudioHandler(BaseHTTPRequestHandler):
 
     def post_workspace(self, url):
         try:
-            if url.path in {"/api/upload", "/api/video-import"}:
+            if url.path == "/api/dictation":
+                self.claim_editor()
+                text = providers.dictation_text(self.body(2 * 1024 * 1024), self.headers.get_content_type())
+                self.json({"text": text})
+                return
+            if url.path == "/api/upload":
+                self.claim_editor()
+                self.json(*self.post_upload(parse_qs(url.query)))
+                return
+            if url.path == "/api/video-import":
                 self.claim_editor()
                 query = parse_qs(url.query)
                 name = query.get("name", [""])[0]
                 folder = query.get("folder", [flow.DEFAULT])[0]
-                directory = flow.asset_directory(query.get("relative_path", [""])[0], name)
+                if Path(name).suffix.lower() not in m.VIDEO:
+                    raise ValueError("请选择 MP4 或 WebM 视频")
                 data = self.body(m.MAX_ASSET)
                 with LOCK:
                     flow.folder_info(folder)
-                if url.path == "/api/video-import":
-                    if Path(name).suffix.lower() not in m.VIDEO:
-                        raise ValueError("请选择 MP4 或 WebM 视频")
-                    with LOCK:
-                        self.claim_editor()
-                        item = m.register_asset(name, data, "导入视频")
-                        flow.add_assets(folder, [item["id"]])
-                    self.json(open_editable_video(folder, m.find_asset(item["id"])))
-                    return
-                with LOCK:
                     self.claim_editor()
-                    item = m.register_asset(name, data)
-                    project = flow.add_assets(folder, [item["id"]], directory)
-                    paths = project.get("asset_directories", {}).get(item["id"], [])
-                    if paths:
-                        item = {**item, "directories": paths}
-                self.json(m.public_asset(item))
+                    item = m.register_asset(name, data, "导入视频")
+                    flow.add_assets(folder, [item["id"]])
+                self.json(open_editable_video(folder, m.find_asset(item["id"])))
                 return
             if self.headers.get_content_type() != "application/json":
                 raise ValueError("需要 JSON 请求")
-            limit = 16 if url.path in {"/api/save", "/api/export", "/api/range-proposal", "/api/template-save"} else 2
-            self.json(self.mutate(url.path, json.loads(self.body(limit * 1024 * 1024))))
+            limit = 16 if url.path in {"/api/save", "/api/export", "/api/range-proposal", "/api/template-save",
+                                       "/api/character-action"} else 2
+            result = self.mutate(url.path, json.loads(self.body(limit * 1024 * 1024)))
+            accepted = url.path == "/api/production-step" and result.get("accepted")
+            self.json(result, 202 if accepted else 200)
         except Forbidden as exc:
             self.json({"error": str(exc)}, 403)
         except FileNotFoundError:
@@ -1011,6 +1335,48 @@ class StudioHandler(BaseHTTPRequestHandler):
             hint = (str(exc) if isinstance(exc, ValueError) and not isinstance(exc, UnicodeError)
                     else "无法处理输入，请检查文件格式或运行依赖")
             self.json({"error": hint}, 400)
+
+    def post_upload(self, query):
+        phase = query.get("phase", [""])[0]
+        owner = (m.data_dir(), self.account["user_id"] if self.account else "")
+        uploads = self.server.uploads
+        if phase in ("", "start"):
+            name = query.get("name", [""])[0]
+            folder = query.get("folder", [flow.DEFAULT])[0]
+            directory = flow.asset_directory(query.get("relative_path", [""])[0], name)
+            background = query.get("background") == ["1"]
+            asset_type = query.get("type", [""])[0]
+            if phase == "start":
+                with LOCK:
+                    flow.folder_info(folder)
+                size = int(query.get("size", [0])[0])
+                return uploads.start(owner, (folder, name, directory, background, asset_type), size), 201
+            return self.import_upload(folder, name, directory, background, asset_type, self.body(m.MAX_ASSET))
+        identity = query.get("upload", [""])[0]
+        if phase == "part":
+            offset = int(query.get("offset", [-1])[0])
+            return uploads.append(identity, owner, offset, self.body(PART_BYTES)), 200
+        if phase == "finish":
+            return uploads.finish(identity, owner, self.import_upload)
+        if phase == "cancel":
+            return uploads.cancel(identity, owner), 200
+        raise ValueError("无法识别上传操作。")
+
+    def import_upload(self, folder, name, directory, background, asset_type, data):
+        with LOCK:
+            flow.folder_info(folder)
+        archive = Path(name).suffix.lower() == ".zip"
+        if asset_type not in ("", "screenshot") or archive and asset_type:
+            raise ValueError("请选择一张受支持的界面截图。")
+        if archive and background:
+            self.claim_editor()
+            return self.media.archive(folder, data, directory), 202
+        files, directories, skipped = (flow.read_asset_archive(data, directory) if archive
+                                        else ([(name, data, directory)], [], 0))
+        self.claim_editor()
+        result = flow.import_asset_files(folder, files, directories, skipped, LOCK, archive=archive,
+                                         authorize=self.claim_editor, asset_type=asset_type)
+        return result, 200
 
     def mutate(self, path, data):
         if not isinstance(data, dict):
@@ -1022,6 +1388,8 @@ class StudioHandler(BaseHTTPRequestHandler):
         if space and path not in {"/api/template", "/api/subtitles", "/api/motion-asset"}:
             self.claim_editor()
         folder = data.get("folder", flow.DEFAULT)
+        if path == "/api/dictation-correct":
+            return dictation_correction.correct(data.get("text"), data.get("inline", False))
         if path == "/api/voice-preview":
             return {"audio": base64.b64encode(providers.voice_preview(data.get("voice", ""))).decode("ascii")}
         if path == "/api/team-preview":
@@ -1036,14 +1404,40 @@ class StudioHandler(BaseHTTPRequestHandler):
         if path == "/api/template-markdown":
             with LOCK:
                 index = flow.scoped_index(folder, m.asset_index())
+            if data.get("ppt_preview") is not None:
+                shot = m.normalize_shot(data["ppt_preview"], index, set())
+                phase = data.get("phase")
+                if "ppt_page" not in shot or phase not in ("opening", "body", "closing"):
+                    raise ValueError("请选择原稿参考页")
+                options = m.ppt_options(data.get("ppt_options"))
+                ratio = "9:16" if data.get("ratio") == "9:16" else "16:9"
+                example = ppt_design.example(shot, options["mode"], phase, ratio, index,
+                                             derived=phase == "closing" and options["closing"] == -1)
+                return {"scene": example}
+            if presentation := data.get("presentation"):
+                source = index[m.require_asset(presentation, index, "文档")]
+                if source["path"].suffix.lower() != ".pptx":
+                    raise ValueError("请上传 .pptx 格式的 PowerPoint 文件")
+                project, pictures, notes = pptx_templates.visual_source(source)
+                with LOCK:
+                    if space:
+                        self.claim_editor()
+                    project, additions = pptx_templates.materialize(project, pictures, index, origin=presentation)
+                    if additions:
+                        flow.add_visual_assets(folder, additions)
+                return {"project": project, "notes": notes}
             markdown = m.string(data.get("markdown", ""), 12000)
             if master := data.get("master"):
                 return {"project": template_design.import_master(master, markdown, index)}
             reference = index[m.require_asset(data["reference"], index, "图片")] if data.get("reference") else None
             documents = [m.require_asset(key, index, "文档") for key in m.entries(data.get("documents", []), 3)]
             if documents:
-                notes = [f"# {item['title']}\n{item['text'][:4000]}" for item in flow.sources(documents, index)]
-                markdown = "\n\n".join([markdown, *notes]).strip()[:12000]
+                sources = flow.sources(documents, index)
+                if not markdown.strip() and len(sources) == 1 and index[documents[0]]["path"].suffix.lower() == ".docx":
+                    markdown = sources[0]["text"]
+                else:
+                    sections = [f"# {item['title']}\n{item['text'][:4000]}" for item in sources]
+                    markdown = "\n\n".join([markdown, *sections]).strip()[:12000]
             project, asset, notes = template_design.draft(markdown, data.get("ratio"), index, reference,
                                                           mode=data.get("mode", "native"))
             with LOCK:
@@ -1072,6 +1466,66 @@ class StudioHandler(BaseHTTPRequestHandler):
         if path == "/api/folder-new":
             with LOCK:
                 return flow.add_folder(data["name"])
+        if path == "/api/asset-folders":
+            paths = [m.string(path, 1025) for path in m.entries(data.get("directories"), 200)]
+            if any(":" in path for path in paths):
+                raise ValueError("素材的文件夹路径无效")
+            paths = [flow.asset_directory(path + "/_", "_") for path in paths]
+            with LOCK:
+                self.claim_editor()
+                flow.add_asset_entries(folder, (), paths)
+            return {"ok": True}
+        if path == "/api/asset-remove":
+            with LOCK:
+                self.claim_editor()
+                item = flow.scoped_index(folder, m.asset_index()).get(data.get("asset"))
+                if not item or item.get("library_hidden"):
+                    raise ValueError("这份文件已从项目资产库移除")
+                flow.remove_asset_placement(folder, item, m.string(data.get("directory", ""), 1024),
+                                            m.string(data.get("name"), 180))
+            return {"ok": True}
+        if path == "/api/asset-screenshot":
+            with LOCK:
+                self.claim_editor()
+                index = flow.scoped_index(folder, m.asset_index())
+                asset = m.require_asset(data.get("asset"), index, "图片")
+                item = index[asset]
+                if not m.in_library(item) or not visual_assets.is_screenshot_source(item):
+                    raise ValueError("请选择已在当前项目库中的界面截图。")
+                info = chat_images.screenshot_metadata(item["path"])
+                flow.add_asset_entries(folder, (), metadata={asset: info})
+                return m.public_asset({**item, **info})
+        if path == "/api/asset-folder-remove":
+            with LOCK:
+                self.claim_editor()
+                flow.remove_asset_folder(folder, m.string(data.get("directory"), 1024))
+            return {"ok": True}
+        if path == "/api/asset-collect":
+            with LOCK:
+                video = flow.key(data["id"])
+                self.claim_editor(video)
+                if flow.folder_of(video) != folder:
+                    raise ValueError("对话不属于当前项目")
+                project = m.read_json(active_project_path(video))
+                state = flow.read_state(video) or {}
+                media = state.get("drafts", {}).get("roles", {}).get("media", {})
+                candidates = set(required_assets(project))
+                candidates.update(row["asset"] for row in media.get("placements", []) if row)
+                candidates.update(row.get("candidate") for row in media.get("scene_requests", []))
+                asset = m.string(data.get("asset"), 100)
+                index = flow.scoped_index(folder, m.asset_index())
+                item = index.get(asset)
+                if item and item["source"] == "百炼万相" and asset not in candidates:
+                    candidates.add((self.media.wan(video, folder).get("asset") or {}).get("id"))
+                if not item or asset not in candidates or item["kind"] not in ("图片", "视频"):
+                    raise ValueError("请选择当前视频的图片或视频素材")
+                if not m.in_library(item):
+                    info = {"title": item["title"], "tags": item.get("tags", []),
+                            "reusable": True, "library_approved": True}
+                    flow.add_visual_assets(folder, {asset: info})
+                    flow.add_assets(folder, [asset])
+                    item = flow.scoped_index(folder, {asset: m.find_asset(asset)})[asset]
+                return m.public_asset(item)
         if path == "/api/production-new":
             with LOCK:
                 template = data.get("template")
@@ -1081,8 +1535,10 @@ class StudioHandler(BaseHTTPRequestHandler):
                     index = flow.scoped_index(folder, m.asset_index())
                     selected = library(index, folder).get(flow.key(template))
                     if selected is None:
-                        raise ValueError("所选模板不在当前项目的模板库")
-                    ratio = selected["project"]["ratio"]
+                        raise ValueError("所选模板不在当前工作区的模板库")
+                    use_template_assets(folder, selected, index)
+                    if not selected.get("style_pack"):
+                        ratio = selected["project"]["ratio"]
                 state, project = flow.create_video(folder, data["name"], ratio,
                     conversation=data.get("conversation") is True, template=template)
                 versions.History().record(state["id"], project, state, getattr(self, "account", None), title="创建了视频")
@@ -1090,6 +1546,25 @@ class StudioHandler(BaseHTTPRequestHandler):
         if path == "/api/production-step":
             self.claim_editor(data["id"])
             return production_step(data, folder, actor=self.account, authorize=lambda: self.claim_editor(data["id"]))
+        if path == "/api/conversation-rename":
+            video = flow.key(data["id"])
+            name = m.string(data.get("name", ""), 100).strip()
+            if not name:
+                raise ValueError("请输入对话名称")
+            with LOCK:
+                if flow.folder_of(video) != folder:
+                    raise ValueError("这条对话不在当前项目")
+                self.claim_editor(video)
+                file = active_project_path(video)
+                project = m.read_json(file)
+                if project["name"] != name:
+                    history = versions.History()
+                    state = flow.read_state(video)
+                    history.ensure(video, project, state)
+                    project = {**project, "name": name}
+                    m.save_json(file, project)
+                    history.record(video, project, state, self.account, title="重命名对话")
+                return {"name": name, "change": versions.last_changes(video)}
         if path in {"/api/conversation-delete", "/api/conversation-restore"}:
             video = flow.key(data["id"])
             deleting = path == "/api/conversation-delete"
@@ -1124,36 +1599,55 @@ class StudioHandler(BaseHTTPRequestHandler):
                 return {"saved": True, "fingerprint": updated}
         if path == "/api/new":
             with LOCK:
-                state, project = flow.create_video(folder, data.get("name", "未命名短片"), data.get("ratio"),
-                                                    data.get("draft"), production=False)
-                versions.History().record(state["id"], project, state, getattr(self, "account", None), title="创建了视频")
+                template = data.get("template")
+                draft = data.get("draft")
+                default_name = "未命名短片"
+                title = "创建了视频"
+                if template is not None:
+                    item = flow.read_template(folder, template, {})
+                    if not item or not (item.get("motion") or item.get("style_pack") or item.get("animated")):
+                        raise ValueError("请选择可套用的视频或动效模板")
+                    template = item["id"]
+                    use_template_assets(folder, item, flow.scoped_index(folder, m.asset_index()))
+                    title = "套用了 MG 模板" if item.get("style_pack") else "套用了动效模板"
+                    if draft is None:
+                        draft = (mg_style_samples.sample_project(template, data.get("ratio") or "16:9")
+                                 if item.get("style_pack") else item["project"])
+                        if item.get("style_pack"):
+                            default_name = draft["name"]
+                state, project = flow.create_video(folder, data.get("name", default_name), data.get("ratio"),
+                                                    draft, production=False, conversation=bool(template),
+                                                    template=template)
+                versions.History().record(state["id"], project, state, getattr(self, "account", None), title=title)
                 return {"id": state["id"], "project": project, "projects": list_projects(folder),
                         "fingerprint": fingerprint(project)}
         index = flow.scoped_index(folder, m.asset_index())
         if path == "/api/import":
             with LOCK:
+                if data.get("kind") == "team-asset":
+                    asset_id = data["id"]
+                    shared = m.team_library().get(asset_id)
+                    if not shared or asset_id not in index:
+                        raise ValueError("请从已审核的团队共享素材中选择")
+                    flow.add_asset_entries(folder, [(asset_id, None, shared["title"])])
+                    return {"id": asset_id}
                 original = flow.scoped_index(data["source"], m.asset_index())
                 key = data["id"]
                 if data.get("kind") == "template":
                     template = library(original, data["source"]).get(key)
                     if not template:
                         raise ValueError("源项目没有该模板")
-                    keep = set(required_assets(template["project"]))
-                    generated = {asset: {field: original[asset][field] for field in ("title", "tags", "reusable")}
-                                 for asset in keep if asset not in index and "reusable" in original.get(asset, {})}
-                    if generated:
-                        flow.add_visual_assets(folder, generated)
-                    flow.add_assets(folder, sorted(keep - generated.keys()))
-                    clone = {**template, "id": m.uid(), "folder": folder}
-                    m.save_json(m.data_dir() / "templates" / (clone["id"] + ".json"), clone)
-                    return {"id": clone["id"]}
-                if key not in original or original[key].get("reusable") is False:
+                    # Old clients still send import requests. Reuse the shared template.
+                    template = flow.workspace_template(template, folder)
+                    use_template_assets(folder, template, index)
+                    return {"id": template["id"]}
+                if key not in original or not m.in_library(original[key]):
                     raise ValueError("源项目没有该素材")
                 source = original[key]
-                if "reusable" in source and key not in index:
-                    flow.add_visual_assets(folder, {key: {field: source[field] for field in ("title", "tags", "reusable")}})
-                else:
-                    flow.add_assets(folder, [key])
+                if source.get("library_approved"):
+                    flow.add_visual_assets(folder, {key: {"title": source["title"], "tags": source.get("tags", []),
+                                                           "reusable": True, "library_approved": True}})
+                flow.add_asset_entries(folder, [(key, None, source["title"])])
                 if source.get("role_id") and source.get("role_name"):
                     role = {field: source[field] for field in ("role_id", "role_name", "tags", "sha256")}
                     m.save_json(m.data_dir() / "roles" / folder / (flow.key(key.lower()) + ".json"),
@@ -1172,6 +1666,8 @@ class StudioHandler(BaseHTTPRequestHandler):
                                          data.get("reference", ""))
         if path == "/api/range-proposal":
             return edits.propose(data, index)
+        if path == "/api/character-action":
+            return edits.timeline.character_action(data, index)
         if path == "/api/motion-asset":
             return motion_assets.load(data["asset"],index)
         if path == "/api/motion-place":
@@ -1189,16 +1685,31 @@ class StudioHandler(BaseHTTPRequestHandler):
                     raise ValueError("请把播放头移到镜头内")
                 selection={"start":at,"end":window[2],"tracks":["mg"]}
                 return motion_assets.place(project,motion_assets.load(data["asset"],index),selection,index)
-        if path == "/api/template":
+        if path == "/api/template-use":
             with LOCK:
                 item = flow.read_template(folder, data["id"], index)
                 if not item:
                     raise ValueError("模板不存在或已删除")
+                if data.get("revision", "") != item.get("revision", ""):
+                    raise ValueError("模板已更新，请重新加载模板库")
+                materials = use_template_assets(folder, item, index)
+                return {"assets": [m.public_asset(row) for row in materials.values()]}
+        if path == "/api/template":
+            with LOCK:
+                item = flow.read_template(folder, data["id"], index, ratio=data.get("ratio"))
+                if not item:
+                    raise ValueError("模板不存在或已删除")
                 if data.get("detail") is True:
-                    return {**flow.template_summary(item), "project": item["project"]}
+                    details = {key: item[key] for key in ("text_fields", "image_slot", "text_slots") if key in item}
+                    if item.get("animated"):
+                        details["text_fields"] = [layer["id"] for shot in item["project"]["scenes"]
+                                                  for layer in shot["layers"] if layer["type"] == "text"]
+                    return {**flow.template_summary(item), "project": item["project"], **details}
                 return item["project"]
         if path == "/api/template-save":
             with LOCK:
+                if data.get("id"):
+                    index.update(template_materials(flow.read_template(folder, data["id"], index), index))
                 return flow.save_template(folder, data["name"], data["project"], index,
                                           template=data.get("id"), revision=data.get("revision"))
         if path == "/api/template-delete":
@@ -1236,8 +1747,12 @@ class StudioHandler(BaseHTTPRequestHandler):
             with LOCK:
                 file = active_project_path(video)
                 state = flow.read_state(video)
-                if state and state.get("guided_course") and state["stage"] != "edit":
-                    raise ValueError("请在对话中完成微课审核后再渲染")
+                if state and state["stage"] != "edit":
+                    raise ValueError("请在对话中完成制作确认后再渲染")
+                if state and state.get("visual_review"):
+                    raise ValueError("请先处理对话中的画面要求。")
+                if state and state.get("guided_course"):
+                    flow.require_course_requirements(state)
                 job = self.media.export(project, index, release_version())
                 if (state and state["folder"] == folder and state["stage"] == "edit" and m.read_json(file) == project):
                     record_preview(state, job, self.account)
@@ -1248,6 +1763,10 @@ class StudioHandler(BaseHTTPRequestHandler):
                 state = flow.read_state(data["id"])
                 if not state or state["folder"] != folder or state["stage"] != "edit":
                     raise ValueError("完成审核后才能生成视频预览")
+                if state.get("visual_review"):
+                    raise ValueError("请先处理对话中的画面要求。")
+                if state.get("guided_course"):
+                    flow.require_course_requirements(state)
                 if (m.data_dir(), state["id"]) in ACTIVE_STEPS:
                     raise ValueError("请等待本对话当前操作完成")
                 if state.get("preview"):
@@ -1311,11 +1830,12 @@ class StudioHandler(BaseHTTPRequestHandler):
 
 
 def studio_ready(port):
+    expected = service_health(pxb_auth.Settings.from_environment(configured_public_origin()))
     client = HTTPConnection(LOOPBACK, port, timeout=.8)
     try:
         client.request("GET", "/api/health")
         response = client.getresponse()
-        return response.status == 200 and json.loads(response.read(1024)) == HEALTH
+        return response.status == 200 and json.loads(response.read(1024)) == expected
     except (OSError, HTTPException, ValueError):
         return False
     finally:

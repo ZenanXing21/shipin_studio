@@ -87,6 +87,54 @@ class SpeechTests(unittest.TestCase):
         opener.open.assert_called_once()
 
 
+class DictationTests(unittest.TestCase):
+    def test_temporary_audio_is_normalized_and_discarded_after_recognition(self):
+        seen = []
+
+        def recognize(path, *, seconds):
+            seen.append(path)
+            self.assertEqual(seconds, 1)
+            self.assertTrue(path.read_bytes().startswith(b"RIFF"))
+            return [{"text": "以绿白为基础配色，"}, {"text": "AI"}, {"text": "Studio"}]
+
+        with patch.object(providers, "ff", return_value="ffmpeg"), patch.object(
+                providers, "capabilities", return_value={"asr": True}), patch.object(
+                providers.subprocess, "run", return_value=Mock(stdout=b"12"*16000)) as decode, patch.object(
+                providers, "transcribe", side_effect=recognize):
+            result = providers.dictation_text(b"recording", "audio/webm")
+        self.assertEqual(result, "以绿白为基础配色，AI Studio")
+        self.assertFalse(seen[0].exists())
+        self.assertEqual(decode.call_args.kwargs["input"], b"recording")
+
+    def test_rejects_invalid_empty_and_overlong_audio_before_provider_call(self):
+        with patch.object(providers, "ff", return_value="ffmpeg"), patch.object(
+                providers, "transcribe") as recognize, patch.object(
+                providers, "capabilities", return_value={"asr": True}), patch.object(
+                providers.subprocess, "run") as decode:
+            with self.assertRaisesRegex(ValueError, "格式"):
+                providers.dictation_text(b"other", "text/plain")
+            decode.assert_not_called()
+            decode.return_value.stdout = b""
+            with self.assertRaisesRegex(ValueError, "录音"):
+                providers.dictation_text(b"short", "audio/mp4")
+            decode.return_value.stdout = b"12"*16000*63
+            with self.assertRaisesRegex(ValueError, "60 秒"):
+                providers.dictation_text(b"long", "audio/ogg")
+            recognize.assert_not_called()
+
+    def test_missing_provider_and_transcription_failure(self):
+        with patch.object(providers, "capabilities", return_value={"asr": False}):
+            with self.assertRaisesRegex(ValueError, "未配置"):
+                providers.dictation_text(b"clip", "audio/webm")
+        with patch.object(providers, "ff", return_value="ffmpeg"), patch.object(
+                providers, "capabilities", return_value={"asr": True}), patch.object(
+                providers.subprocess, "run", return_value=Mock(stdout=b"12"*16000)), patch.object(
+                providers, "transcribe", side_effect=ValueError("连接外部服务失败")) as transcribe:
+            with self.assertRaisesRegex(ValueError, "连接"):
+                providers.dictation_text(b"clip", "audio/webm")
+            self.assertFalse(transcribe.call_args.args[0].exists())
+
+
 class SubtitleTests(unittest.TestCase):
     def test_bailian_audio_uses_the_same_key_and_keeps_completed_timestamps(self):
         env = {**TEST_ENV, "BAILIAN_ASR_MODEL": "qwen-audio-3.1-asr-flash"}

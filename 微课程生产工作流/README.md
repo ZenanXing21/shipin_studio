@@ -2,7 +2,7 @@
 
 ## 当前版本入口
 
-项目根目录的 `AGENTS.md` 和 `workflow-current.json` 指向本工作区已发布的当前流程。开始新片段、继续制作和交付前运行 `python 微课程生产工作流/scripts/workflow_version.py verify --scope microcourse`；`flow.py` 的制作与检查命令也会自动执行此校验。文件变更后先完成修订与验证，再用新版本号运行 `publish --scope microcourse --version <新版本号>`。校验失败会列出新增、缺失或修改的流程文件，不能把旧 ZIP、历史稿或单个文件的修改时间当成最新版依据。产品宣传片技能单独使用 `--scope video-shotcraft`。当前未连接远程仓库，因此这里校验的是本机发布快照；跨电脑同步还需建立团队版本源。
+项目根目录的 `AGENTS.md` 和本目录的 `workflow-current.json` 指向本工作区已发布的当前流程。开始新片段、继续制作和交付前运行 `python 微课程生产工作流/scripts/workflow_version.py verify --scope microcourse`；`flow.py` 的制作与检查命令也会自动执行此校验。文件变更后先完成修订与验证，再用新版本号运行 `publish --scope microcourse --version <新版本号>`。校验失败会列出新增、缺失或修改的流程文件，不能把旧 ZIP、历史稿或单个文件的修改时间当成最新版依据。产品宣传片技能单独使用 `--scope video-shotcraft`。GitHub 保存团队使用的源码版本与发布标签。每次切换版本后，在当前工作区运行校验。[仓库版本管理](../README.md#版本管理)
 
 首次使用先看 [`一页操作卡.md`](一页操作卡.md)。需要自己拖拽修改静态样图时，打开[可视化母版编辑器](可视化编辑器/README.md)：直接在画布改字、拖动、调整字号/字重/颜色，保存为待审新版。
 

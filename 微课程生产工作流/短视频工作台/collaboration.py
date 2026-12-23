@@ -74,16 +74,15 @@ class Collaboration:
             return self.project_copy(account, value("id"))
         if path == "/api/space-assets":
             index = m.asset_index()
+            folders = set()
             if space:
                 items = [{**index[key], **meta} for key, meta in m.team_library().items() if key in index]
             else:
-                directories = {}
-                for project in flow.list_folders().values():
-                    for key, paths in project.get("asset_directories", {}).items():
-                        directories.setdefault(key, set()).update(paths)
-                items = [{**asset, "directories": sorted(directories[key])} if key in directories else asset
-                         for key, asset in team_assets.personal_library(index).items() if key != "standard"]
-            return {"assets": [m.public_asset(item) for item in items]}
+                folder = value("folder", flow.DEFAULT)
+                folders.update(flow.folder_info(folder).get("asset_folders", ()))
+                items = [asset for key, asset in flow.scoped_index(folder, index).items()
+                         if key != "standard" and m.in_library(asset)]
+            return {"assets": [m.public_asset(item) for item in items], "directories": sorted(folders)}
         video = flow.key(value("id"))
         project, state = project_and_state(video)
         if path == "/api/edit-control":
@@ -172,8 +171,8 @@ class Collaboration:
             folder = flow.key(data["folder"])
             flow.folder_info(folder)
             item = team_assets.copy_to_workspace(source, metadata)
-            flow.add_assets(folder, [item["id"]])
-            return m.public_asset(item)
+            flow.add_asset_entries(folder, [(item["id"], None, metadata["title"])])
+            return m.public_asset(flow.scoped_index(folder, {item["id"]: item})[item["id"]])
 
     def project_copy(self, account, video, target=None):
         self.require_account(account)
@@ -184,7 +183,7 @@ class Collaboration:
                 raise ValueError("可编辑的视频工程才能复制到团队")
             history = versions.History()
             revision = history.ensure(video, project, state)
-            materials = [team_assets.owned_asset(key, state["folder"]) for key in required_assets(project)]
+            materials = [team_assets.owned_asset(key, state["folder"], for_project=True) for key in required_assets(project)]
         if target is None:
             return {"name": project["name"], "revision": revision,
                     "assets": [record["title"] for _, record in materials]}

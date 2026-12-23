@@ -6,6 +6,8 @@ import re
 import unicodedata
 
 import model as m
+import motion_templates
+import storyboard_visuals
 
 
 KINDS = {
@@ -24,6 +26,7 @@ CONTEXT_TOKENS = 256_000
 OUTPUT_RESERVE = 16_000
 RECENT_MESSAGES = 16
 SUMMARY_ITEMS = 96
+DESIGN_RECORDS = 12
 
 
 def context_limit():
@@ -97,6 +100,68 @@ def project_notes(folder, channel="main"):
     return read_notes(project_path(folder, channel))
 
 
+def design_path(folder):
+    return project_path(folder).with_suffix("") / "MEMORY.md"
+
+
+def design_records(folder):
+    path = design_path(folder)
+    try:
+        with path.open(encoding="utf-8") as file:
+            content = file.read(18_000)
+    except (OSError, UnicodeError):
+        return {}
+    return {match[1]: match[2].strip() for match in re.finditer(
+        r"(?ms)^<!-- studio:([a-z0-9-]{1,64}) -->\n(.*?)(?=^<!-- studio:|\Z)", content)
+        if match[2].strip() and not SECRET.search(match[2])}
+
+
+def design_markdown(records):
+    return "# 项目制作记忆\n\n" + "\n\n".join(f"<!-- studio:{key} -->\n{value}" for key, value in records.items()) + "\n"
+
+
+def design_context(folder, request):
+    query = terms(request[:1800])
+    rows = list(reversed(design_records(folder).values()))
+    rows.sort(key=lambda row: overlap(query, row), reverse=True)
+    return [text for text in rows if overlap(query, text) >= 3 or REFERENCE.search(request)][:3]
+
+
+def record_design(state, project, templates):
+    board = state.get("drafts", {}).get("storyboard", {}).get("shots", [])
+    if not board:
+        return
+    video = state["id"]
+    if not re.fullmatch(r"[a-z0-9-]{1,64}", video):
+        return
+    name = project.get("name", "")
+    title = "## " + (compact_text(name, 85) if not SECRET.search(name) else "已确认方案")
+    template = templates.get(state.get("template"), {}).get("title") or state.get("guided_course", {}).get("template_title")
+    lines = [title, "- 画幅 · " + project["ratio"]]
+    if template and not SECRET.search(template):
+        lines.append("- 画面风格 · " + compact_text(template, 100))
+    for shot in board:
+        behavior = shot.get("performance", {})
+        events = shot.get("narrative", {}).get("actions", [])
+        interaction = " → ".join(event["event"] for event in events) or ", ".join(
+            event["action"] for event in shot.get("interaction", {}).get("actions", []))
+        cast = "、".join(actor["name"] + "（" + actor["personality"] + "）" for actor in shot.get("narrative_cast", []))
+        motions = ", ".join(beat["action"] for beat in behavior.get("beats", []))
+        parts = [shot.get("title", ""), cast or shot.get("role", ""), interaction, shot.get("visual", ""), motions,
+                 behavior.get("tempo", "")]
+        if not any(parts[1:]):
+            continue
+        text = compact_text(" · ".join(compact_text(part, 90) for part in parts if part and not SECRET.search(part)), 200)
+        if text:
+            lines.append("- " + text)
+        if len(lines) >= 7:
+            break
+    records = design_records(state["folder"])
+    records.pop(video, None)
+    records[video] = "\n".join(lines)
+    m.save_text(design_path(state["folder"]), design_markdown(dict(list(records.items())[-DESIGN_RECORDS:])))
+
+
 def team_notes():
     return read_notes(m.data_dir() / "team-memory.json") if m.is_team_workspace() else []
 
@@ -104,17 +169,31 @@ def team_notes():
 def show(state):
     local = state.get("memory", {})
     checkpoint = local.get("checkpoint", {})
+    designs = design_records(state["folder"])
     return {"session": local.get("notes", []), "project": project_notes(state["folder"], state.get("chat_channel", "main")),
             "team": team_notes(), "compacted": checkpoint.get("count", 0),
             "summary": [item["text"] for item in checkpoint.get("summary", [])[-8:]],
-            "capacity": context_limit()}
+            "capacity": context_limit(), "design_markdown": design_markdown(designs) if designs else ""}
 
 
 def public_state(state):
     if state is None:
         return None
-    return {**{key: value for key, value in state.items() if key != "memory"},
-            "chat_id": state.get("chat_id", "main:" + state["id"]), "memory_view": show(state)}
+    result = {key: value for key, value in state.items() if key not in ("memory", "_portrait")}
+    drafts = result.get("drafts", {})
+    if board := drafts.get("storyboard"):
+        result["drafts"] = {**drafts, "storyboard": storyboard_visuals.review_board(board)}
+    if isinstance(result.get("messages"), list):
+        messages = []
+        for line in result["messages"]:
+            if line.get("refs"):
+                line = {**line, "refs": [motion_templates.canonical_id(ref) for ref in line["refs"]]}
+            artifact = line.get("artifact", {})
+            if artifact.get("kind") == "storyboard":
+                line = {**line, "artifact": storyboard_visuals.review_board(artifact)}
+            messages.append(line)
+        result["messages"] = messages
+    return {**result, "chat_id": state.get("chat_id", "main:" + state["id"]), "memory_view": show(state)}
 
 
 def preference_key(text):
@@ -268,6 +347,7 @@ class Recall:
         self.results = [row for row in self.history if row.get("artifact")]
         self.index = index
         self.checkpoint = local.get("checkpoint", {})
+        self.designs = design_context(state["folder"], text)
         self.notes = []
         seen = set()
         for item in [*reversed(local.get("notes", [])),
@@ -307,6 +387,7 @@ class Recall:
         selected = {row["id"]: row["text"] for row in [*relevant, *summary[-8:]]}
         context = {
             "preferences": self.notes[:10],
+            "project_design": list(self.designs),
             "checkpoint_messages": self.checkpoint.get("count", 0),
             "history": [{"role":row["role"],"text":compact_text(row["text"], 420) if available < 16_000 else row["text"]}
                         for row in recent],
@@ -315,7 +396,7 @@ class Recall:
             "artifacts": [{"id":rid,"kind":row["artifact"]["kind"],"text":compact_text(self.label(row), 180)}
                           for rid,row in list(candidates.items())[:12]],
         }
-        for key in ("history", "memory_summary", "recalled", "artifacts", "preferences"):
+        for key in ("history", "memory_summary", "recalled", "artifacts", "project_design", "preferences"):
             while context[key] and context_cost(context) > available:
                 context[key].pop(0 if key == "history" else -1)
         return context
@@ -338,6 +419,7 @@ class Recall:
         choices = {"script": ("script",), "speech": ("script","speech"), "speech-captions": ("script","speech"),
                    "captions": ("speech","captions"), "edit-captions": ("captions",),
                    "storyboard": ("storyboard","captions","script"), "video": ("storyboard","captions","speech","script"),
+                   "microcourse": ("storyboard","captions","speech","script"),
                    "edit-video": ("video-edit","speech"), "apply-edit": ("video-edit",)}
         if not (REFERENCE.search(text) or re.search(r"[「『“]",text)):
             return None

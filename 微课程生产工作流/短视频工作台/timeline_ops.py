@@ -1,6 +1,7 @@
 """Structured timeline operations that change whole items or their order."""
 
 from copy import deepcopy
+from pathlib import Path
 
 import model as m
 import motion_layout
@@ -49,6 +50,210 @@ def require_fits(project):
 def unlocked_shot(shot):
     if shot["locked"] or any(item["locked"] for item in [*shot["groups"], *shot["layers"]]):
         raise ValueError("这个镜头包含锁定内容")
+
+
+def existing_mascot_look(rig, layers):
+    """Recover joint bindings from old timeline geometry, never supply new artwork."""
+    import character_motion
+    look = rig["look"]
+    if look["form"] != "mascot" or look.get("parts"):
+        return look
+    joints = {"角色轮廓": "body", "左臂": "arm", "左手": "arm", "嘴部": "face",
+              "左眼": "eye", "右眼": "eye"}
+    parts = [layer for layer in layers if layer["shape"] in character_motion.RIG_SHAPES]
+    if not set(joints).issubset(layer["name"] for layer in parts):
+        return look
+    left, top = min(p["x"] for p in parts), min(p["y"] for p in parts)
+    size = max(max(p["x"]+p["w"]-left, p["y"]+p["h"]-top) for p in parts)
+    unit = 240/size
+    design = []
+    for part in parts:
+        x, y = part["x"]-left, part["y"]-top
+        rotation = part.get("rotation", 0)
+        if rig["facing"] < 0:
+            x, rotation = size-x-part["w"], -rotation
+        design.append({"joint": joints.get(part["name"], "static"), "name": part["name"], "color": part["color"],
+                       "shape": part["shape"], "rotation": rotation,
+                       "box": [round(v*unit, 6) for v in (x, y, part["w"], part["h"])]})
+    return {**look, "parts": character_motion.native_parts(design)}
+
+
+def retarget_bone_key(key, base, layer):
+    mirror = -1 if bool(layer.get("flip_x")) != bool(base.get("flip_x")) else 1
+    sx, sy = mirror*layer["w"]/base["w"], layer["h"]/base["h"]
+    return {**key,"x":layer["x"]+sx*(key["x"]-base["x"]),
+            "y":layer["y"]+sy*(key["y"]-base["y"]),
+            "rotation":layer.get("rotation",0)+mirror*(key.get("rotation",0)-base.get("rotation",0))}
+
+
+def replace_character_art(project, previous, design, records, index):
+    """Replay the current clips against a new skeleton, without rebuilding unrelated layers."""
+    import character_cutout
+    import character_motion
+    import character_quality
+    import character_skills
+
+    result = deepcopy(project)
+    changed = []
+    for i, shot in enumerate(result["scenes"]):
+        for group in shot["groups"]:
+            rig = group.get("rig")
+            if not rig or group.get("rig_id") != previous["id"]:
+                continue
+            if rig["look"].get("mesh", {}).get("asset") != previous["preview"]:
+                raise ValueError("时间线上角色原画已经变更，请重新选择角色。")
+            parts = [layer for layer in shot["layers"] if layer.get("group") == group["id"]]
+            if shot.get("locked") or group.get("locked") or any(p.get("locked") for p in parts):
+                raise ValueError(f"第{i+1}镜的角色已锁定，请先解锁。")
+            steps = [character_motion.Movement(character_skills.ACTIONS[c["action"]], "", c["start"],
+                                               c["end"], c["face"]) for c in rig["clips"]]
+            rig["look"] = deepcopy(design["look"])
+            layers, (sx, sy) = character_cutout.draw(rig["look"], rig["bounds"], steps,
+                                                     shot["duration"], group["id"])
+            if rig["facing"] < 0:
+                character_motion.mirror_parts(layers, rig["bounds"])
+                sx = rig["bounds"][0]*2+rig["bounds"][2]-sx
+            rig["shoulder"] = [sx, sy]
+            by_name = {p["name"]: p for p in layers}
+            original = [p for p in parts if p["name"] in by_name]
+            if len(original) != len(layers) or len({p["name"] for p in original}) != len(layers):
+                raise ValueError(f"第{i+1}镜人物图层已拆分或缺失，请检查后再替换。")
+            for part in original:
+                fresh = by_name[part["name"]]
+                for key in ("asset", "keys", "x", "y", "w", "h", "rotation"):
+                    if key in fresh:
+                        part[key] = fresh[key]
+            if rig["contacts"]:
+                character_cutout.contact(original, rig, list(rig["contacts"]), replace=True,
+                                         writing=any(c["action"] == "write" for c in rig["clips"]))
+            if i not in changed:
+                changed.append(i)
+    if not changed:
+        raise ValueError("时间线上找不到这位角色，已保留原工程。")
+    result = m.normalize_project(result, index)
+    for i in changed:
+        record = records[i] if i < len(records) else {"program": ""}
+        character_quality.inspect_project({"scenes": [result["scenes"][i]]}, [record])
+    return result
+
+
+def rebind_character(shot, group, parts, index):
+    """Re-fit the selected actor to its original image and replay its action clips."""
+    import character_art
+    import character_cutout
+    import character_motion
+    import character_runtime
+    import character_skills
+
+    rig = group["rig"]
+    look = rig["look"]
+    skin = next((part for part in parts if part.get("rig_skin")), None)
+    if look["form"] != "cutout" or not skin or look.get("mesh", {}).get("asset") != skin["asset"]:
+        raise ValueError("当前角色缺少可重新绑定的原画")
+    if look.get("binding_version") != character_cutout.BINDING_VERSION:
+        artwork = character_art.rebind(Path(index[skin["asset"]]["path"]), look["joints"],
+                                       source_pose=look.get("source_pose") is True)
+        new_mesh = {"asset":skin["asset"],**artwork["mesh"]}
+        look = {**look,"joints":artwork["joints"],"mesh":new_mesh,
+                "binding_version":character_cutout.BINDING_VERSION}
+        rig["look"] = {**look,**character_cutout.normalize(look,character_art.ASSET_ID)}
+    steps = [character_motion.Movement(character_skills.ACTIONS[clip["action"]],"",clip["start"],clip["end"],clip["face"])
+             for clip in rig["clips"] if clip["end"]-clip["start"] >= .012]
+    layers, (sx,sy) = character_cutout.draw(rig["look"],rig["bounds"],steps,shot["duration"],group["id"])
+    if rig["facing"] < 0:
+        character_motion.mirror_parts(layers,rig["bounds"])
+        sx = rig["bounds"][0]*2+rig["bounds"][2]-sx
+    rig["shoulder"] = [sx,sy]
+    by_name = {layer["name"]:layer for layer in layers if not layer.get("rig_skin")}
+    updated = set()
+    for part in parts:
+        if not (base := by_name.get(part["name"])):
+            continue
+        frames = {key["t"]:key for key in base["keys"] if part["start"] < key["t"] < part["end"]}
+        for time in (part["start"],part["end"]):
+            frames[time] = {"t":time,**character_runtime.pose_at(base,time),"easing":"smooth"}
+        part["keys"] = [retarget_bone_key(frames[time],base,part) for time in sorted(frames)]
+        updated.add(part["id"])
+    if not updated:
+        raise ValueError("未找到可重新绑定的角色控制图层")
+    if rig["contacts"]:
+        character_cutout.contact(parts,rig,rig["contacts"])
+    return character_patch(shot,group["id"],updated,index)
+
+
+def character_patch(shot, group, updated, index):
+    checked = m.normalize_shot(shot, index, set())
+    return {"parts":[{"id":p["id"],"keys":p["keys"]} for p in checked["layers"] if p["id"] in updated],
+            "rig":next(g["rig"] for g in checked["groups"] if g["id"]==group)}
+
+
+def character_action(data, index):
+    """Return a patch for one actor only. The editor owns undo and saving."""
+    import character_motion
+    import character_skills
+    shot = m.normalize_shot(data["shot"], index, set())
+    groups = {g["id"]: g for g in shot["groups"]}
+    group = groups.get(data["group"])
+    if not group or not (rig := group.get("rig")):
+        raise ValueError("请选择带骨骼的角色组")
+    kinds = ("shape", "image") if rig["look"]["form"] in ("cutout", "sprite") else ("shape",)
+    parts = [layer for layer in shot["layers"] if layer.get("group") == group["id"] and layer["type"] in kinds]
+    if not parts:
+        raise ValueError("角色组中没有人物部件")
+    parent = group
+    while parent:
+        if parent["locked"] or shot["locked"] or any(part["locked"] for part in parts):
+            raise ValueError("请先解锁镜头、角色和部件")
+        parent = groups.get(parent["parent"])
+    if data.get("rebind") is True:
+        return rebind_character(shot,group,parts,index)
+    start = bounded(data["start"], min(p["start"] for p in parts), max(p["end"] for p in parts)-.08, "动作起点")
+    end = bounded(data["end"], start+.08, max(p["end"] for p in parts), "动作终点")
+    action, face = data["action"], data["face"]
+    if action not in character_skills.ACTIONS or face not in character_skills.FACES:
+        raise ValueError("未知动作或表情")
+    # Bake once in local time, then retime the entire gesture to the selected interval.
+    row = {"performance": {"style": rig["style"], "tempo": rig["tempo"],
+                           "beats": [{"event": 1, "action": action, "face": face}]}, "event_clock": [(0, 4)]}
+    poses, baked = character_motion.draw(rig["role"], existing_mascot_look(rig, parts), rig["bounds"], row, 0, 4,
+                                         facing=rig["facing"], compact=rig["compact"])
+    span = baked["rig"]["clips"][0]["end"]
+    templates = {}
+    for pose in poses:
+        templates.setdefault(pose["name"], []).append(pose)
+    updated = []
+    for layer in parts:
+        matches = templates.get(layer["name"])
+        if not matches:
+            continue
+        base = matches.pop(0)
+        if not (start < layer["end"] and end > layer["start"]):
+            continue
+        frames = {k["t"]: k for k in layer["keys"] if not start <= k["t"] <= end}
+        # Keep the user's placement, dimensions, colours, mirroring and IDs.
+        for t in (start, end):
+            frames[t] = {k: layer[k] for k in ("x", "y", "rotation", "scale", "opacity") if k in layer}
+            frames[t]["t"] = t
+        for key in base.get("keys", []):
+            if key["t"] > span+.001:
+                continue
+            t = round(start + min(1, key["t"]/span)*(end-start), 3)
+            frames[t] = retarget_bone_key({**key,"t":t},base,layer)
+        if len(frames) > 100:
+            raise ValueError("角色关键帧过多，请扩大替换范围或拆分镜头")
+        layer["keys"] = [frames[t] for t in sorted(frames)]
+        updated.append(layer["id"])
+    if not updated:
+        raise ValueError("未找到可驱动的角色部件")
+    clips = [{"action": action, "face": face, "start": start, "end": end}]
+    for clip in rig["clips"]:
+        if clip["start"] < start:
+            clips.append({**clip, "end": min(start, clip["end"])})
+        if clip["end"] > end:
+            clips.append({**clip, "start": max(end, clip["start"])})
+    rig["clips"] = sorted(clips, key=lambda c: c["start"])
+    rig["contacts"] = [point for point in rig["contacts"] if not start <= point[0] <= end]
+    return character_patch(shot,group["id"],updated,index)
 
 
 def whole_item(span, left, right):
@@ -193,7 +398,7 @@ def restyle_shot(project, shot, template):
         elif title and item["id"] == title["id"] and new_title:
             item["color"] = new_title["color"]
         layers.append(item)
-    if len(fixed) + len(layers) > 60:
+    if len(fixed) + len(layers) > m.MAX_LAYERS:
         raise ValueError("套用模板后超出镜头图层数量上限")
     old_groups = motion_layout.groups_for_layers(shot["groups"], shot["layers"])
     used_groups = motion_layout.groups_for_layers(shot["groups"], layers)

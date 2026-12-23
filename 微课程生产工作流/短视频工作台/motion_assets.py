@@ -7,6 +7,8 @@ import re
 import model as m
 import motion_layout
 import motion_sync
+import motion_templates
+import character_runtime
 import timeline_ops
 
 
@@ -14,6 +16,19 @@ KIND = "动效"
 LAYOUT_ALIASES = {"循环图": ("闭环图", "循环动效", "闭环动效"),
                   "因果图": ("因果链", "因果动效"),
                   "时间里程碑": ("时间轴", "里程碑动效"), "比较图": ("对比图",)}
+
+
+def rigged_character(role, look, bounds, shoulder, facing, compact, steps, performance, seconds):
+    """A reusable rig embedded in its timeline group. No separate media upload."""
+    import character_skills
+    names = {v: k for k, v in character_skills.ACTIONS.items()}
+    return character_runtime.normalize({
+        "type": character_runtime.TYPE, "role": role, "look": look, "bounds": bounds,
+        "shoulder": shoulder, "facing": facing, "compact": compact,
+        "clips": [{"action": names.get(s.action, "observe"), "face": s.face or "neutral",
+                   "start": s.start, "end": s.end} for s in steps],
+        "style": performance.get("style", "natural"), "tempo": performance.get("tempo", "neutral"),
+    }, seconds)
 
 
 def supported_layer(item):
@@ -32,8 +47,11 @@ def normalized_preview(name, ratio, shot, group, *, layers=None):
     if not layers:
         return None
     items = [{**deepcopy(layer), "locked": False, "group": group["id"]} for layer in layers]
+    preview_group = {"id": group["id"], "name": group["name"]}
+    if group.get("rig"):
+        preview_group.update(rig=group["rig"], rig_id=group["rig_id"], motion_component="character-code")
     return m.normalize_project({"name":name,"ratio":ratio,"scenes":[{
-        "name":name,"bg":shot["bg"],"duration":shot["duration"],"groups":[{"id":group["id"],"name":group["name"]}],
+        "name":name,"bg":shot["bg"],"duration":shot["duration"],"groups":[preview_group],
         "layers":items}]},{})
 
 
@@ -114,6 +132,9 @@ def save(project):
 
 
 def load(asset, index):
+    asset = motion_templates.canonical_id(asset)
+    if asset in motion_templates.BY_ID:
+        return motion_templates.project(asset)
     item = index.get(asset, {})
     if item.get("kind") != KIND:
         raise ValueError("找不到本项目已确认的动效")
@@ -173,7 +194,7 @@ def place(project, preset, selection, index, *, group=None, existing=()):
            for layer in shot["layers"]):
         return output
     source = preset["scenes"][0]
-    if len(shot["layers"])+len(source["layers"]) > 60 or len(shot["groups"]) >= 60:
+    if len(shot["layers"])+len(source["layers"]) > m.MAX_LAYERS or len(shot["groups"]) >= 60:
         raise ValueError("本镜头的图层数已达上限")
     available = min(end-start,source["duration"])
     speed = available/source["duration"]
@@ -204,5 +225,11 @@ def place(project, preset, selection, index, *, group=None, existing=()):
     if preset["ratio"]!=project["ratio"]:
         motion_layout.fit_layers(added,preset["ratio"],project["ratio"],(126,220,1794,900))
     shot["layers"].extend(added)
-    shot["groups"].append({"id":group,"name":preset["name"]})
+    placed = {"id": group, "name": preset["name"]}
+    if len(source["groups"]) == 1 and (rig := source["groups"][0].get("rig")):
+        clip_data = {**rig, "clips": [{**c, "start": offset(c["start"]), "end": offset(c["end"])}
+                                      for c in rig["clips"]],
+                     "contacts": [[offset(t), x, y] for t, x, y in rig["contacts"]]}
+        placed.update(rig=clip_data, rig_id=source["groups"][0]["rig_id"], motion_component="character-code")
+    shot["groups"].append(placed)
     return m.normalize_project(output,index)

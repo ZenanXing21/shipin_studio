@@ -4,7 +4,6 @@ import shutil
 
 import model as m
 import production as flow
-import visual_assets
 from workspaces import Forbidden
 
 
@@ -37,25 +36,19 @@ def copy_to_workspace(source, metadata):
 
 
 def personal_library(index):
-    approved = {}
-    for folder in flow.list_folders().values():
-        for asset, meta in folder.get("visual_assets", {}).items():
-            if meta.get("reusable") is True:
-                approved[asset] = meta
-    return {key: {**item, **approved[key]} if item.get("source") == visual_assets.CHAT_GENERATED else item
-            for key, item in index.items()
-            if item.get("source") != visual_assets.CHAT_GENERATED or key in approved}
+    return {key: item for folder in flow.list_folders() for key, item in flow.scoped_index(folder, index).items()
+            if m.in_library(item)}
 
 
-def owned_asset(key, folder=None):
+def owned_asset(key, folder=None, *, for_project=False):
     index = m.asset_index()
     index = flow.scoped_index(folder, index) if folder else personal_library(index)
     item = index.get(key)
-    if (not item or not re.fullmatch(r"upload-[a-f0-9]{18}", key)
-            or item.get("source") == visual_assets.CHAT_GENERATED and item.get("reusable") is not True):
+    if not item or not re.fullmatch(r"upload-[a-f0-9]{18}", key) or not (for_project or m.in_library(item)):
         raise ValueError("请选择个人库中的素材")
     return item["path"], {name: value for name, value in item.items()
-                          if name not in {"path", "reusable", "source_folder", "asset"}}
+                          if name not in {"path", "reusable", "source_folder", "asset", "placements", "directories",
+                                          "library_hidden"}}
 
 
 class Reviews:
